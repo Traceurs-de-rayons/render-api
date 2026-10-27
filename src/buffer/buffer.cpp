@@ -75,9 +75,13 @@ VkBufferUsageFlags Buffer::getVkUsageFlags() const {
 	case BufferType::TRANSFER_DST:
 		flags = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 		break;
+	case BufferType::GEOMETRY:
+		flags = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		break;
 	}
 
-	if ((type_ == BufferType::STORAGE || type_ == BufferType::VERTEX || type_ == BufferType::INDEX) && memoryType_ == BufferMemory::DEVICE_LOCAL) {
+	if ((type_ == BufferType::STORAGE || type_ == BufferType::VERTEX || type_ == BufferType::INDEX || type_ == BufferType::GEOMETRY) &&
+		memoryType_ == BufferMemory::DEVICE_LOCAL) {
 		flags |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	}
 

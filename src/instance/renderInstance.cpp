@@ -323,6 +323,7 @@ InitDeviceResult RenderInstance::addGPU(const device::Config& config) {
 
 	VkPhysicalDeviceFeatures  deviceFeatures{};
 	deviceFeatures.multiDrawIndirect = VK_TRUE;
+	deviceFeatures.drawIndirectFirstInstance = VK_TRUE; // the scene draws say which draw they are by their first instance
 	VkPhysicalDeviceFeatures2 deviceFeatures2{};
 	deviceFeatures2.sType	 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 	deviceFeatures2.pNext	 = &vulkan11Features;

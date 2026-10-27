@@ -10,7 +10,8 @@
 
 namespace renderApi {
 
-	enum class BufferType { VERTEX, INDEX, UNIFORM, STORAGE, STAGING, TRANSFER_SRC, TRANSFER_DST, INDIRECT };
+	// GEOMETRY: vertices and indices read by address in the shaders (getDeviceAddress()), never bound.
+	enum class BufferType { VERTEX, INDEX, UNIFORM, STORAGE, STAGING, TRANSFER_SRC, TRANSFER_DST, INDIRECT, GEOMETRY };
 
 	enum class BufferUsage { STATIC, DYNAMIC, STREAM };
 
@@ -114,6 +115,6 @@ namespace renderApi {
 		return buffer;
 	}
 
-} 
+}
 
 #endif
