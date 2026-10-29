@@ -3,6 +3,7 @@
 #include "buffer/buffer.hpp"
 #include "renderDevice.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <vulkan/vulkan_core.h>
@@ -55,7 +56,8 @@ VkImageUsageFlags Image::getVkUsageFlags() const {
 
 	switch (usage_) {
 	case ImageUsage::TEXTURE:
-		flags = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		// Read back too: each mip level is made from the one above it (generateMipmaps).
+		flags = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 		break;
 	case ImageUsage::RENDER_TARGET:
 		flags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -358,6 +360,13 @@ bool Image::uploadDataStaged(const void* data, size_t size) {
 
 	vkCmdCopyBufferToImage(cmd, staging.getHandle(), image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
+	// With mip levels, the upload is the first one and the others are made from it, each half
+	// the one above (generateMipmaps leaves the whole image ready to be read).
+	if (mipLevels_ > 1 && arrayLayers_ == 1 && type_ == ImageType::IMAGE_2D) {
+		gpu_->endOneTimeCommands(cmd);
+		generateMipmaps();
+		return true;
+	}
 	transitionLayout(cmd, ImageLayout::SHADER_READ_ONLY);
 
 	gpu_->endOneTimeCommands(cmd);
@@ -555,8 +564,15 @@ bool Sampler::create(device::GPU* gpu, const SamplerCreateInfo& info) {
 	samplerInfo.addressModeU			= convertAddressMode(info.addressModeU);
 	samplerInfo.addressModeV			= convertAddressMode(info.addressModeV);
 	samplerInfo.addressModeW			= convertAddressMode(info.addressModeW);
-	samplerInfo.anisotropyEnable		= info.enableAnisotropy ? VK_TRUE : VK_FALSE;
-	samplerInfo.maxAnisotropy			= info.maxAnisotropy;
+	// Anisotropy is a feature of the device (enabled at its creation when the card has it), up
+	// to a limit of the card.
+	VkPhysicalDeviceFeatures   features{};
+	VkPhysicalDeviceProperties properties{};
+	vkGetPhysicalDeviceFeatures(gpu_->physicalDevice, &features);
+	vkGetPhysicalDeviceProperties(gpu_->physicalDevice, &properties);
+	const bool anisotropy				= info.enableAnisotropy && features.samplerAnisotropy;
+	samplerInfo.anisotropyEnable		= anisotropy ? VK_TRUE : VK_FALSE;
+	samplerInfo.maxAnisotropy			= anisotropy ? std::min(info.maxAnisotropy, properties.limits.maxSamplerAnisotropy) : 1.0f;
 	samplerInfo.borderColor				= VK_BORDER_COLOR_INT_OPAQUE_BLACK;
 	samplerInfo.unnormalizedCoordinates = VK_FALSE;
 	samplerInfo.compareEnable			= VK_FALSE;

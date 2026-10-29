@@ -321,7 +321,10 @@ InitDeviceResult RenderInstance::addGPU(const device::Config& config) {
 	vulkan11Features.pNext = &vulkan12Features;
 	vulkan12Features.pNext = &meshShaderFeatures;
 
+	VkPhysicalDeviceFeatures supported{};
+	vkGetPhysicalDeviceFeatures(gpu->physicalDevice, &supported);
 	VkPhysicalDeviceFeatures  deviceFeatures{};
+	deviceFeatures.samplerAnisotropy = supported.samplerAnisotropy; // textures seen at a grazing angle stay sharp
 	deviceFeatures.multiDrawIndirect = VK_TRUE;
 	deviceFeatures.drawIndirectFirstInstance = VK_TRUE; // the scene draws say which draw they are by their first instance
 	VkPhysicalDeviceFeatures2 deviceFeatures2{};

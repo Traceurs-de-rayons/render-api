@@ -102,6 +102,8 @@ namespace renderApi::gpuTask {
 		bool isBuilt_	  = false;
 		std::atomic_bool enabled_	  = true;
 		bool autoExecute_ = false;
+		std::atomic_bool paced_			 = false;
+		std::atomic_bool frameRequested_ = false;
 
 		std::mutex executionMutex_;
 
@@ -184,6 +186,13 @@ namespace renderApi::gpuTask {
 
 		void setAutoExecute(bool autoExecute) { autoExecute_ = autoExecute; }
 		bool isAutoExecute() const { return autoExecute_; }
+		// A paced task is run by the GPU thread only when a frame was asked for, once per request
+		// (requests made before it ran count once); one that is not runs on every turn of the GPU
+		// thread, as fast as the GPU goes.
+		void setPaced(bool paced) { paced_ = paced; }
+		void requestFrame() { frameRequested_ = true; }
+		// Whether the GPU thread runs it now: always unpaced, else when a frame is asked for (taken).
+		bool takeFrame() { return !paced_ || frameRequested_.exchange(false); }
 
 		void registerWithGPU();
 		void unregisterFromGPU();

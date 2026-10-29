@@ -19,7 +19,7 @@ gpuLoopThreadResult renderApi::device::gpuThreadLoop(GPU& gpu) {
 			std::lock_guard<std::mutex> lock(gpu.GpuTasksMutex);
 
 			for (auto* task : gpu.GpuTasks) {
-				if (task && task->isBuilt() && task->isEnabled() && task->isAutoExecute()) {
+				if (task && task->isBuilt() && task->isEnabled() && task->isAutoExecute() && task->takeFrame()) {
 					task->execute();
 					tasksToWait.push_back(task);
 				}
