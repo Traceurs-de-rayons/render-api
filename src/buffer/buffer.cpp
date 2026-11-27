@@ -148,7 +148,7 @@ bool Buffer::allocate(VkMemoryPropertyFlags properties, bool deviceAddress) {
 void Buffer::destroy() {
 	if (gpu_ && gpu_->device) {
 		if (memory_ != VK_NULL_HANDLE)
-			vkFreeMemory(gpu_->device, memory_, nullptr); // unmaps it
+			vkFreeMemory(gpu_->device, memory_, nullptr);
 		if (buffer_ != VK_NULL_HANDLE)
 			vkDestroyBuffer(gpu_->device, buffer_, nullptr);
 	}
