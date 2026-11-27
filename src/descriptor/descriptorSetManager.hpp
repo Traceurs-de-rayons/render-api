@@ -18,6 +18,8 @@ namespace renderApi::device {
 
 namespace renderApi::descriptor {
 
+	inline constexpr uint32_t MAX_BINDLESS_TEXTURES = 128;
+
 	enum class DescriptorType {
 		UNIFORM_BUFFER,
 		STORAGE_BUFFER,

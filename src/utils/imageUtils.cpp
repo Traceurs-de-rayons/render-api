@@ -20,14 +20,13 @@ bool saveBufferAsPPM(const std::string& filename, renderApi::Buffer& buffer, uin
 
 	void* data = buffer.map();
 	if (!data) {
-		std::cerr << "Cannot save PPM: failed to map buffer" << std::endl;
+		std::cerr << "Cannot save PPM: buffer is not mapped (STATIC)" << std::endl;
 		return false;
 	}
 
 	std::ofstream file(filename, std::ios::binary);
 	if (!file.is_open()) {
 		std::cerr << "Cannot save PPM: failed to open file " << filename << std::endl;
-		buffer.unmap();
 		return false;
 	}
 
@@ -44,7 +43,6 @@ bool saveBufferAsPPM(const std::string& filename, renderApi::Buffer& buffer, uin
 	}
 
 	file.close();
-	buffer.unmap();
 
 	std::cout << "Image saved to " << filename << " (" << width << "x" << height << ")" << std::endl;
 	return true;

@@ -128,6 +128,7 @@ GPU::~GPU() {
 void GPU::cleanup() {
 	if (device) {
 		vkDeviceWaitIdle(device);
+		destroyTransfer();
 
 		if (commandPool) {
 			vkDestroyCommandPool(device, commandPool, nullptr);

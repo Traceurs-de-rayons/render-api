@@ -22,11 +22,12 @@ bool GraphicsPipeline::createSwapchain() {
 	if (window_) {
 		int windowWidth = 0;
 		int windowHeight = 0;
-		SDL_GetWindowSize(window_, &windowWidth, &windowHeight);
+		SDL_Vulkan_GetDrawableSize(window_, &windowWidth, &windowHeight); // pixels, not screen points
 		if (windowWidth <= 0 || windowHeight <= 0) {
 			std::cerr << "GraphicsPipeline: Window size invalid for swapchain" << std::endl;
 			return false;
 		}
+		windowExtent_ = {static_cast<uint32_t>(windowWidth), static_cast<uint32_t>(windowHeight)};
 	}
 
 	VkSurfaceCapabilitiesKHR capabilities;
@@ -95,17 +96,18 @@ bool GraphicsPipeline::createSwapchain() {
 	if (capabilities.currentExtent.width != UINT32_MAX) {
 		extent = capabilities.currentExtent;
 	} else {
+		// Wayland: the surface takes the size of the swapchain, so it is made the size of the window.
 		if (window_) {
-			int windowWidth = 0;
-			int windowHeight = 0;
-			SDL_GetWindowSize(window_, &windowWidth, &windowHeight);
-			width_ = static_cast<uint32_t>(windowWidth);
-			height_ = static_cast<uint32_t>(windowHeight);
+			width_	= windowExtent_.width;
+			height_ = windowExtent_.height;
 		}
 		extent		  = {width_, height_};
 		extent.width  = std::clamp(extent.width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width);
 		extent.height = std::clamp(extent.height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height);
 	}
+	// Viewports and framebuffers follow the real swapchain size, even when the surface imposed it.
+	width_	= extent.width;
+	height_ = extent.height;
 
 	uint32_t imageCount;
 	if (requestedImageCount_ > 0) {
@@ -250,6 +252,22 @@ bool GraphicsPipeline::recreateSwapchain() {
 	}
 
 	return true;
+}
+
+// Wayland never reports a resized window as out of date: the compositor stretches the old images,
+// and the picture no longer lines up with the mouse. The window size is checked before each frame.
+bool GraphicsPipeline::followWindowSize() {
+	if (!window_ || swapchain_ == VK_NULL_HANDLE)
+		return true;
+
+	int width  = 0;
+	int height = 0;
+	SDL_Vulkan_GetDrawableSize(window_, &width, &height);
+	if (width <= 0 || height <= 0)
+		return false;
+	if (static_cast<uint32_t>(width) == windowExtent_.width && static_cast<uint32_t>(height) == windowExtent_.height)
+		return true;
+	return recreateSwapchain();
 }
 
 void GraphicsPipeline::destroySwapchain() {

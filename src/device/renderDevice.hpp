@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <string>
@@ -77,10 +78,30 @@ namespace renderApi::device {
 
 		bool meshShaderSupported = false;
 
+		// Copies between the CPU and buffers the CPU cannot see go through one staging buffer,
+		// command buffer and fence, made on first use and reused (transferMutex guards them).
+		struct Transfer {
+			VkCommandPool	pool	= VK_NULL_HANDLE;
+			VkCommandBuffer cmd		= VK_NULL_HANDLE;
+			VkFence			fence	= VK_NULL_HANDLE;
+			VkBuffer		staging = VK_NULL_HANDLE;
+			VkDeviceMemory	memory	= VK_NULL_HANDLE;
+			void*			mapped	= nullptr;
+		} transfer;
+		std::mutex transferMutex;
+
 		~GPU();
 		void			cleanup();
 		VkCommandBuffer beginOneTimeCommands();
 		void			endOneTimeCommands(VkCommandBuffer commandBuffer);
+
+		// Synchronous copies, ordered after the work already submitted to the queue: they wait for
+		// the GPU to have finished with the buffer, and later work sees what they wrote.
+		bool uploadToBuffer(VkBuffer dst, VkDeviceSize offset, const void* data, VkDeviceSize size);
+		bool downloadFromBuffer(VkBuffer src, VkDeviceSize offset, void* data, VkDeviceSize size);
+		bool copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize size);
+		// Memory type with all the wanted properties, or UINT32_MAX when there is none.
+		uint32_t findMemoryTypeIndex(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
 
 		std::unique_lock<std::mutex> lockTasks() {
 			++tasksLockRequests;
@@ -89,6 +110,14 @@ namespace renderApi::device {
 			return lock;
 		}
 		VkQueue			getPresentQueue();
+
+	  private:
+		bool createTransfer();
+		void destroyTransfer();
+		bool runTransfer(const std::function<void(VkCommandBuffer)>& record);
+		VkQueue submitQueue() const;
+
+	  public:
 
 		VkInstance getInstance() const { return instance; }
 		VkPhysicalDevice getPhysicalDevice() const { return physicalDevice; }

@@ -16,6 +16,9 @@ bool GpuTask::acquireFrame(bool usesSwapchain, uint32_t& imageIndex) {
 		return true;
 	}
 
+	if (!graphicsPipelines_[0]->followWindowSize())
+		return false;
+
 	VkFence inFlightFence = graphicsPipelines_[0]->getInFlightFence();
 	if (inFlightFence != VK_NULL_HANDLE) {
 		vkWaitForFences(gpu_->device, 1, &inFlightFence, VK_TRUE, UINT64_MAX);

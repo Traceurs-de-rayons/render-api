@@ -94,6 +94,7 @@ namespace renderApi::gpuTask {
 
 		VkPresentModeKHR preferredPresentMode_ = VK_PRESENT_MODE_IMMEDIATE_KHR;
 		uint32_t		 requestedImageCount_  = 0;
+		VkExtent2D		 windowExtent_{}; // drawable size of the window when the swapchain was made
 
 		// Optional overrides applied by GpuTask::build
 		std::optional<uint32_t> descriptorSetIndex_; // use this descriptor manager set instead of set 0
@@ -173,6 +174,8 @@ namespace renderApi::gpuTask {
 
 		bool createSwapchain();
 		bool recreateSwapchain();
+		// Rebuilds the swapchain when the window changed size; false while it has no area (minimized).
+		bool followWindowSize();
 		void destroySwapchain();
 
 		VkFramebuffer  getSwapchainFramebuffer(uint32_t index) const;
