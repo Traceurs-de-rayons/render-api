@@ -14,32 +14,6 @@
 
 using namespace renderApi::descriptor;
 
-DescriptorSet::DescriptorSet()
-	: gpu_(nullptr), descriptorSet_(VK_NULL_HANDLE), layout_(VK_NULL_HANDLE) {}
-
-DescriptorSet::~DescriptorSet() {
-	destroy();
-}
-
-DescriptorSet::DescriptorSet(DescriptorSet&& other) noexcept
-	: gpu_(other.gpu_), descriptorSet_(other.descriptorSet_), layout_(other.layout_), bindings_(std::move(other.bindings_)) {
-	other.descriptorSet_ = VK_NULL_HANDLE;
-	other.layout_ = VK_NULL_HANDLE;
-}
-
-DescriptorSet& DescriptorSet::operator=(DescriptorSet&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		gpu_ = other.gpu_;
-		descriptorSet_ = other.descriptorSet_;
-		layout_ = other.layout_;
-		bindings_ = std::move(other.bindings_);
-		other.descriptorSet_ = VK_NULL_HANDLE;
-		other.layout_ = VK_NULL_HANDLE;
-	}
-	return *this;
-}
-
 void DescriptorSet::addBinding(const DescriptorBinding& binding) {
 	bindings_.push_back(binding);
 }
@@ -68,13 +42,15 @@ void DescriptorSet::addTextureArray(uint32_t binding, const std::vector<Texture*
 	if (textures.empty()) {
 		return;
 	}
+	if (textures.size() > MAX_BINDLESS_TEXTURES)
+		std::cerr << "DescriptorSet::addTextureArray: " << textures.size() << " textures, only the first " << MAX_BINDLESS_TEXTURES << " are kept" << std::endl;
 
 	DescriptorBinding desc{};
 	desc.binding = binding;
 	desc.type = DescriptorType::COMBINED_IMAGE_SAMPLER;
-	desc.count = static_cast<uint32_t>(textures.size());
 	desc.stageFlags = stages;
-	desc.textureArray = textures;
+	desc.textureArray.assign(textures.begin(), textures.begin() + std::min<size_t>(textures.size(), MAX_BINDLESS_TEXTURES));
+	desc.count = static_cast<uint32_t>(desc.textureArray.size());
 	bindings_.push_back(desc);
 }
 
@@ -110,7 +86,7 @@ void DescriptorSet::addImageView(uint32_t binding, VkImageView imageView, VkSamp
 	bindings_.push_back(desc);
 }
 
-VkDescriptorType DescriptorSet::convertDescriptorType(DescriptorType type) const {
+VkDescriptorType renderApi::descriptor::toVkDescriptorType(DescriptorType type) {
 	switch (type) {
 	case DescriptorType::UNIFORM_BUFFER:
 		return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -144,11 +120,12 @@ bool DescriptorSet::build(renderApi::device::GPU* gpu, VkDescriptorPool pool) {
 	bindingFlags.reserve(bindings_.size());
 
 	bool needsUpdateAfterBind = false;
+	bool needsBindingFlags	  = false;
 
 	for (const auto& binding : bindings_) {
 		VkDescriptorSetLayoutBinding layoutBinding{};
 		layoutBinding.binding = binding.binding;
-		layoutBinding.descriptorType = convertDescriptorType(binding.type);
+		layoutBinding.descriptorType = toVkDescriptorType(binding.type);
 		if (!binding.textureArray.empty()) {
 			layoutBinding.descriptorCount = MAX_BINDLESS_TEXTURES;
 		} else {
@@ -163,7 +140,12 @@ bool DescriptorSet::build(renderApi::device::GPU* gpu, VkDescriptorPool pool) {
 		if (!binding.textureArray.empty()) {
 			flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
 			needsUpdateAfterBind = true;
+		} else if (!binding.buffer && !binding.texture && !binding.image && !binding.sampler) {
+			// An image view binding may stay empty until updateImageView(): valid while the shader
+			// does not read it.
+			flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 		}
+		needsBindingFlags = needsBindingFlags || flags != 0;
 		bindingFlags.push_back(flags);
 	}
 
@@ -174,14 +156,14 @@ bool DescriptorSet::build(renderApi::device::GPU* gpu, VkDescriptorPool pool) {
 
 	VkDescriptorSetLayoutCreateInfo layoutInfo{};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	if (needsUpdateAfterBind) {
+	if (needsBindingFlags)
 		layoutInfo.pNext = &bindingFlagsInfo;
+	if (needsUpdateAfterBind)
 		layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-	}
 	layoutInfo.bindingCount = static_cast<uint32_t>(layoutBindings.size());
 	layoutInfo.pBindings = layoutBindings.data();
 
-	if (vkCreateDescriptorSetLayout(gpu_->device, &layoutInfo, nullptr, &layout_) != VK_SUCCESS) {
+	if (vkCreateDescriptorSetLayout(gpu_->device, &layoutInfo, nullptr, layout_.replace(gpu_->device)) != VK_SUCCESS) {
 		std::cerr << "Failed to create descriptor set layout" << std::endl;
 		return false;
 	}
@@ -191,12 +173,11 @@ bool DescriptorSet::build(renderApi::device::GPU* gpu, VkDescriptorPool pool) {
 	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	allocInfo.descriptorPool = pool;
 	allocInfo.descriptorSetCount = 1;
-	allocInfo.pSetLayouts = &layout_;
+	allocInfo.pSetLayouts = layout_.ptr();
 
 	if (vkAllocateDescriptorSets(gpu_->device, &allocInfo, &descriptorSet_) != VK_SUCCESS) {
 		std::cerr << "Failed to allocate descriptor set" << std::endl;
-		vkDestroyDescriptorSetLayout(gpu_->device, layout_, nullptr);
-		layout_ = VK_NULL_HANDLE;
+		layout_.reset();
 		return false;
 	}
 
@@ -215,9 +196,13 @@ void DescriptorSet::update() {
 	std::vector<VkDescriptorBufferInfo> bufferInfos;
 	std::vector<VkDescriptorImageInfo> imageInfos;
 
+	// The writes point into these vectors: they are sized up front so that they never reallocate.
+	size_t imageCount = 0;
+	for (const auto& binding : bindings_)
+		imageCount += binding.textureArray.empty() ? 1 : binding.textureArray.size();
 	writes.reserve(bindings_.size());
 	bufferInfos.reserve(bindings_.size());
-	imageInfos.reserve(bindings_.size());
+	imageInfos.reserve(imageCount);
 
 	for (const auto& binding : bindings_) {
 		VkWriteDescriptorSet write{};
@@ -225,7 +210,7 @@ void DescriptorSet::update() {
 		write.dstSet = descriptorSet_;
 		write.dstBinding = binding.binding;
 		write.dstArrayElement = 0;
-		write.descriptorType = convertDescriptorType(binding.type);
+		write.descriptorType = toVkDescriptorType(binding.type);
 		write.descriptorCount = binding.count;
 
 		bool hasResource = false;
@@ -324,17 +309,6 @@ void DescriptorSet::updateImageView(uint32_t binding, VkImageView imageView, VkS
 }
 
 void DescriptorSet::destroy() {
-	if (!gpu_ || !gpu_->device) {
-		return;
-	}
-
-	// Note: descriptor set is freed when pool is destroyed
-	descriptorSet_ = VK_NULL_HANDLE;
-
-	if (layout_ != VK_NULL_HANDLE) {
-		vkDestroyDescriptorSetLayout(gpu_->device, layout_, nullptr);
-		layout_ = VK_NULL_HANDLE;
-	}
-
-	bindings_.clear();
+	descriptorSet_ = VK_NULL_HANDLE; // freed with its pool
+	layout_.reset();
 }

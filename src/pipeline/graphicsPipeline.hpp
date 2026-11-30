@@ -2,26 +2,27 @@
 #define GRAPHICS_PIPELINE_HPP
 
 #include "device/renderDevice.hpp"
+#include "image/image.hpp"
+#include "utils/vkHandle.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
-struct SDL_Window;
-
 namespace renderApi {
 	class Buffer;
 	enum class BufferType;
-} // namespace renderApi
+}
 
 namespace renderApi::gpuTask {
 
 	class GpuTask;
 
-	enum class OutputTarget { BUFFER, SDL_SURFACE };
+	enum class OutputTarget { BUFFER, SURFACE };
 
 	class GraphicsPipeline {
 	  public:
@@ -31,16 +32,13 @@ namespace renderApi::gpuTask {
 		device::GPU* gpu_ = nullptr;
 		std::string	 name_;
 
-		VkShaderModule	 vertexShader_	 = VK_NULL_HANDLE;
-		VkShaderModule	 fragmentShader_ = VK_NULL_HANDLE;
-		VkShaderModule	 taskShader_	 = VK_NULL_HANDLE;
-		VkShaderModule	 meshShader_	 = VK_NULL_HANDLE;
-		VkPipeline		 pipeline_		 = VK_NULL_HANDLE;
-		VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
-		VkRenderPass	 renderPass_	 = VK_NULL_HANDLE;
-		VkFramebuffer	 framebuffer_	 = VK_NULL_HANDLE;
-		VkFence			 renderFence_	 = VK_NULL_HANDLE;
-		std::mutex		 imageMutex_;
+		vk::ShaderModule   vertexShader_;
+		vk::ShaderModule   fragmentShader_;
+		vk::ShaderModule   taskShader_;
+		vk::ShaderModule   meshShader_;
+		vk::RenderPass	   renderPass_;
+		vk::PipelineLayout pipelineLayout_;
+		vk::Pipeline	   pipeline_;
 
 		VkPipelineVertexInputStateCreateInfo   vertexInputInfo_{};
 		VkPipelineInputAssemblyStateCreateInfo inputAssemblyInfo_{};
@@ -50,8 +48,7 @@ namespace renderApi::gpuTask {
 		VkPipelineDepthStencilStateCreateInfo  depthStencil_{};
 		VkPipelineColorBlendStateCreateInfo	   colorBlending_{};
 		VkPipelineColorBlendAttachmentState	   colorBlendAttachment_{};
-
-		std::vector<VkPipelineShaderStageCreateInfo> shaderStages_;
+		std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments_; // one per color attachment, made by build()
 
 		std::vector<VkVertexInputAttributeDescription> vertexAttributes_;
 		std::vector<VkVertexInputBindingDescription>   vertexBindings_;
@@ -61,38 +58,35 @@ namespace renderApi::gpuTask {
 		VkViewport viewport_{};
 		VkRect2D   scissor_{};
 
-		VkFormat	   depthFormat_		 = VK_FORMAT_D32_SFLOAT;
-		VkImage		   depthImage_		 = VK_NULL_HANDLE;
-		VkImageView	   depthImageView_	 = VK_NULL_HANDLE;
-		VkDeviceMemory depthImageMemory_ = VK_NULL_HANDLE;
-		uint32_t	   width_			 = 0;
-		uint32_t	   height_			 = 0;
+		VkFormat depthFormat_ = VK_FORMAT_D32_SFLOAT;
+		Image	 depthImage_;
+		uint32_t width_	 = 0;
+		uint32_t height_ = 0;
 
-		std::vector<VkFormat>		colorFormats_;
-		std::vector<VkImage>		colorImages_;
-		std::vector<VkImageView>	colorImageViews_;
-		std::vector<VkDeviceMemory> colorImageMemories_;
-		uint32_t					colorAttachmentCount_ = 1;
+		std::vector<VkFormat> colorFormats_;
+		std::vector<Image>	  colorImages_;
+		uint32_t			  colorAttachmentCount_ = 1;
+		vk::Framebuffer		  framebuffer_; // offscreen target: the color images and the depth image
 
 		bool enabled_		= true;
 		bool useMeshShader_ = false;
 
 		OutputTarget			   outputTarget_ = OutputTarget::BUFFER;
-		SDL_Window*				   window_		 = nullptr;
-		VkSurfaceKHR			   surface_		 = VK_NULL_HANDLE;
-		VkSwapchainKHR			   swapchain_	 = VK_NULL_HANDLE;
-		std::vector<VkImage>	   swapchainImages_;
-		std::vector<VkImageView>   swapchainImageViews_;
-		std::vector<VkFramebuffer> swapchainFramebuffers_;
+		std::function<VkExtent2D()> getDrawableSize_; // window size in pixels, given with the surface
+		vk::Surface					 surface_; // given by the caller, destroyed with the pipeline
+		vk::Swapchain				 swapchain_;
+		std::vector<VkImage>		 swapchainImages_; // owned by the swapchain
+		std::vector<vk::ImageView>	 swapchainImageViews_;
+		std::vector<vk::Framebuffer> swapchainFramebuffers_;
 
-		std::vector<VkSemaphore> imageAvailableSemaphores_; // Per frame for acquire
-		std::vector<VkSemaphore> renderFinishedSemaphores_; // Per image for present
-		std::vector<VkFence>	 inFlightFences_;
-		std::vector<VkFence>	 imagesInFlight_; // Track which fence is using which image
+		std::vector<vk::Semaphore> imageAvailableSemaphores_; // Per frame for acquire
+		std::vector<vk::Semaphore> renderFinishedSemaphores_; // Per image for present
+		std::vector<vk::Fence>	   inFlightFences_;
+		std::vector<VkFence>	   imagesInFlight_; // Track which fence is using which image (not owned)
 		uint32_t				 currentFrame_		= 0;
 		uint32_t				 maxFramesInFlight_ = 3;
 
-		VkPresentModeKHR preferredPresentMode_ = VK_PRESENT_MODE_IMMEDIATE_KHR;
+		VkPresentModeKHR preferredPresentMode_ = VK_PRESENT_MODE_FIFO_KHR; // vsync, always available
 		uint32_t		 requestedImageCount_  = 0;
 		VkExtent2D		 windowExtent_{}; // drawable size of the window when the swapchain was made
 
@@ -103,6 +97,11 @@ namespace renderApi::gpuTask {
 		bool					dynamicViewport_ = false; // viewport/scissor set with vkCmdSet* while recording
 		bool					preserveDepth_	 = false; // depth attachment loaded instead of cleared
 
+		// The VkPipeline alone, from the render pass, the layout and the current state (viewport included).
+		bool createPipelineObject();
+		bool createLayoutAndPipeline(VkDescriptorSetLayout descriptorSetLayout);
+		// Set by GpuTask::build for the pipelines drawn in the render pass of the first one.
+		GraphicsPipeline* passOwner_ = nullptr;
 		bool createDepthResources();
 		void destroyDepthResources();
 		bool createSwapchainFramebuffers();
@@ -112,12 +111,13 @@ namespace renderApi::gpuTask {
 		friend class GpuTask;
 
 	  public:
-		~GraphicsPipeline();
+		~GraphicsPipeline() { destroy(); }
 
 		GraphicsPipeline(const GraphicsPipeline&)			 = delete;
 		GraphicsPipeline& operator=(const GraphicsPipeline&) = delete;
-		GraphicsPipeline(GraphicsPipeline&& other) noexcept;
-		GraphicsPipeline& operator=(GraphicsPipeline&& other) noexcept;
+		// Owned by their GpuTask and handed out by pointer: never moved.
+		GraphicsPipeline(GraphicsPipeline&&)			= delete;
+		GraphicsPipeline& operator=(GraphicsPipeline&&) = delete;
 
 		void setVertexShader(const std::vector<uint32_t>& spvCode);
 		void setFragmentShader(const std::vector<uint32_t>& spvCode);
@@ -145,7 +145,7 @@ namespace renderApi::gpuTask {
 		void setColorAttachmentFormat(uint32_t index, VkFormat format);
 
 		void setOutputTarget(OutputTarget target);
-		void setSDLWindow(SDL_Window* window);
+		void setSurface(VkSurfaceKHR surface, std::function<VkExtent2D()> getDrawableSize);
 
 		void setPresentMode(VkPresentModeKHR mode);
 		void setSwapchainImageCount(uint32_t count);
@@ -172,7 +172,8 @@ namespace renderApi::gpuTask {
 		// Offscreen targets with a dynamic viewport only: new attachments, same pipeline
 		bool resize(uint32_t width, uint32_t height);
 
-		bool createSwapchain();
+		// oldSwapchain: the one being replaced (presentation goes on with its images until the new one is used).
+		bool createSwapchain(VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
 		bool recreateSwapchain();
 		// Rebuilds the swapchain when the window changed size; false while it has no area (minimized).
 		bool followWindowSize();
@@ -184,24 +185,25 @@ namespace renderApi::gpuTask {
 		VkSwapchainKHR getSwapchain() const { return swapchain_; }
 		VkSurfaceKHR   getSurface() const { return surface_; }
 		VkSemaphore	   getImageAvailableSemaphore() const {
-			   return !imageAvailableSemaphores_.empty() ? imageAvailableSemaphores_[currentFrame_] : VK_NULL_HANDLE;
+			   return !imageAvailableSemaphores_.empty() ? imageAvailableSemaphores_[currentFrame_].get() : VK_NULL_HANDLE;
 		}
 		VkSemaphore getRenderFinishedSemaphore(uint32_t imageIndex) const {
-			return imageIndex < renderFinishedSemaphores_.size() ? renderFinishedSemaphores_[imageIndex] : VK_NULL_HANDLE;
+			return imageIndex < renderFinishedSemaphores_.size() ? renderFinishedSemaphores_[imageIndex].get() : VK_NULL_HANDLE;
 		}
-		VkFence	 getInFlightFence() const { return !inFlightFences_.empty() ? inFlightFences_[currentFrame_] : VK_NULL_HANDLE; }
+		VkFence	 getInFlightFence() const { return !inFlightFences_.empty() ? inFlightFences_[currentFrame_].get() : VK_NULL_HANDLE; }
 		uint32_t getCurrentFrame() const { return currentFrame_; }
 		void	 advanceFrame() { currentFrame_ = (currentFrame_ + 1) % maxFramesInFlight_; }
 
 		const std::string& getName() const { return name_; }
 		VkPipeline		   getPipeline() const { return pipeline_; }
 		VkPipelineLayout   getLayout() const { return pipelineLayout_; }
-		VkRenderPass	   getRenderPass() const { return renderPass_; }
+		// Its own, or that of the pipeline it draws in (sharePassOf).
+		VkRenderPass	   getRenderPass() const { return passOwner_ ? passOwner_->getRenderPass() : renderPass_.get(); }
 		VkFramebuffer	   getFramebuffer() const { return framebuffer_; }
-		VkImage			   getColorImage(uint32_t index = 0) const { return index < colorImages_.size() ? colorImages_[index] : VK_NULL_HANDLE; }
-		VkImageView		   getColorImageView(uint32_t index = 0) const { return index < colorImageViews_.size() ? colorImageViews_[index] : VK_NULL_HANDLE; }
-		VkImage			   getDepthImage() const { return depthImage_; }
-		VkImageView		   getDepthImageView() const { return depthImageView_; }
+		VkImage			   getColorImage(uint32_t index = 0) const { return index < colorImages_.size() ? colorImages_[index].getHandle() : VK_NULL_HANDLE; }
+		VkImageView		   getColorImageView(uint32_t index = 0) const { return index < colorImages_.size() ? colorImages_[index].getView() : VK_NULL_HANDLE; }
+		VkImage			   getDepthImage() const { return depthImage_.getHandle(); }
+		VkImageView		   getDepthImageView() const { return depthImage_.getView(); }
 		VkFormat	 getColorFormat(uint32_t index = 0) const { return index < colorFormats_.size() ? colorFormats_[index] : VK_FORMAT_UNDEFINED; }
 		uint32_t	 getColorAttachmentCount() const { return colorAttachmentCount_; }
 		uint32_t	 getWidth() const { return width_; }
@@ -214,12 +216,13 @@ namespace renderApi::gpuTask {
 		bool isUsingMeshShader() const { return useMeshShader_; }
 		bool isMeshShaderSupported() const { return gpu_ && gpu_->meshShaderSupported; }
 
-		VkFence getRenderFence() const { return renderFence_; }
+		// Waits for the swapchain frames still in flight.
+		void waitFramesInFlight();
 
+		// Copy of color attachment 0 (offscreen target), read after the frames already submitted to the
+		// graphics queue. Formats of 1 to 16 bytes per pixel.
 		std::optional<Buffer> getOutputImageToBuffer();
-
 		void destroy();
-
 		bool build(VkDescriptorSetLayout descriptorSetLayout, uint32_t width, uint32_t height);
 	};
 

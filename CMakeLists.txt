@@ -53,15 +53,12 @@ else()
 	endif()
 endif()
 
-# Find SDL2
-find_package(SDL2 REQUIRED)
-
 # Collect sources
 file(GLOB_RECURSE RENDER_API_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 
 # Create library
 add_library(render-api STATIC ${RENDER_API_SOURCES})
-target_link_libraries(render-api PUBLIC Vulkan::Vulkan SDL2::SDL2)
+target_link_libraries(render-api PUBLIC Vulkan::Vulkan)
 
 # Add all src subdirectories to includes
 file(GLOB SRC_SUBDIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/*)

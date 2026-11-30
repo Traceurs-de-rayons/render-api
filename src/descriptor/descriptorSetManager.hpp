@@ -2,8 +2,11 @@
 #define DESCRIPTOR_SET_MANAGER_HPP
 
 #include <cstdint>
+#include <map>
 #include <vector>
 #include <vulkan/vulkan_core.h>
+
+#include "utils/vkHandle.hpp"
 
 namespace renderApi {
 	class Buffer;
@@ -29,6 +32,8 @@ namespace renderApi::descriptor {
 		SAMPLER
 	};
 
+	VkDescriptorType toVkDescriptorType(DescriptorType type);
+
 	struct DescriptorBinding {
 		uint32_t		 binding;
 		DescriptorType	 type;
@@ -45,15 +50,12 @@ namespace renderApi::descriptor {
 		VkImageLayout imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	};
 
+	// Its VkDescriptorSet belongs to the pool it was allocated from, which frees it.
 	class DescriptorSet {
 	  public:
-		DescriptorSet();
-		~DescriptorSet();
-
-		DescriptorSet(const DescriptorSet&)			  = delete;
-		DescriptorSet& operator=(const DescriptorSet&) = delete;
-		DescriptorSet(DescriptorSet&& other) noexcept;
-		DescriptorSet& operator=(DescriptorSet&& other) noexcept;
+		DescriptorSet()									 = default;
+		DescriptorSet(DescriptorSet&&) noexcept			 = default;
+		DescriptorSet& operator=(DescriptorSet&&) noexcept = default;
 
 		void addBinding(const DescriptorBinding& binding);
 		void addBuffer(uint32_t binding, Buffer* buffer, DescriptorType type, VkShaderStageFlags stages);
@@ -65,9 +67,13 @@ namespace renderApi::descriptor {
 						  VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 		bool build(device::GPU* gpu, VkDescriptorPool pool);
+		// Writes the descriptors. A set a frame in flight still uses may only be written for its texture
+		// arrays (update-after-bind): for the other bindings, wait for the frames first.
 		void update();
 		void updateImageView(uint32_t binding, VkImageView imageView, VkSampler sampler);
+		// Takes effect at the next update().
 		void setTextureArray(uint32_t binding, const std::vector<Texture*>& textures);
+		// Releases the layout and forgets the set; the bindings are kept for the next build().
 		void destroy();
 
 		VkDescriptorSet		  getHandle() const { return descriptorSet_; }
@@ -77,21 +83,19 @@ namespace renderApi::descriptor {
 		const std::vector<DescriptorBinding>& getBindings() const { return bindings_; }
 
 	  private:
-		device::GPU*					gpu_;
-		VkDescriptorSet					descriptorSet_;
-		VkDescriptorSetLayout			layout_;
-		std::vector<DescriptorBinding>	bindings_;
+		device::GPU*				   gpu_			  = nullptr;
+		VkDescriptorSet				   descriptorSet_ = VK_NULL_HANDLE;
+		vk::DescriptorSetLayout		   layout_;
+		std::vector<DescriptorBinding> bindings_;
 
-		VkDescriptorType convertDescriptorType(DescriptorType type) const;
 	};
 
+	// Sets by index. A set keeps its address until it is removed: createSet() never moves the others.
 	class DescriptorSetManager {
 	  public:
-		DescriptorSetManager();
-		~DescriptorSetManager();
-
-		DescriptorSetManager(const DescriptorSetManager&)			 = delete;
-		DescriptorSetManager& operator=(const DescriptorSetManager&) = delete;
+		DescriptorSetManager()							   = default;
+		DescriptorSetManager(DescriptorSetManager&&) noexcept = default;
+		DescriptorSetManager& operator=(DescriptorSetManager&&) noexcept = default;
 
 		DescriptorSet* createSet(uint32_t setIndex = 0);
 		DescriptorSet* getSet(uint32_t setIndex);
@@ -99,8 +103,11 @@ namespace renderApi::descriptor {
 		void		   clearSets();
 
 		bool build(device::GPU* gpu);
+		// Releases the pool and the layouts; the sets and their bindings stay for the next build().
 		void destroy();
 
+		// In set index order. A pipeline uses one of these sets, bound as its set 0 (see
+		// GraphicsPipeline::setDescriptorSetIndex): they are not bound side by side.
 		std::vector<VkDescriptorSetLayout> getLayouts() const;
 		std::vector<VkDescriptorSet>	   getDescriptorSets() const;
 
@@ -108,10 +115,9 @@ namespace renderApi::descriptor {
 		bool	 isBuilt() const { return pool_ != VK_NULL_HANDLE; }
 
 	  private:
-		device::GPU*					 gpu_;
-		VkDescriptorPool				 pool_;
-		std::vector<DescriptorSet>		 sets_;
-		std::vector<uint32_t>			 setIndices_;
+		device::GPU*					  gpu_ = nullptr;
+		vk::DescriptorPool				  pool_; // declared first: outlives the sets allocated from it
+		std::map<uint32_t, DescriptorSet> sets_;
 
 		bool createPool();
 	};

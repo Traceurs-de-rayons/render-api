@@ -9,75 +9,66 @@
 
 using namespace renderApi::gpuTask;
 
+VkQueue GpuTask::queue() const { return gpu_->taskQueue(!graphicsPipelines_.empty()); }
+
+// The fences are only reset right before the submit that signals them again: a frame that stops
+// earlier leaves them signaled, and the next wait does not block forever.
 bool GpuTask::acquireFrame(bool usesSwapchain, uint32_t& imageIndex) {
 	if (!usesSwapchain) {
-		vkWaitForFences(gpu_->device, 1, &fence_, VK_TRUE, UINT64_MAX);
-		vkResetFences(gpu_->device, 1, &fence_);
+		if (vkWaitForFences(gpu_->device, 1, fence_.ptr(), VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+			std::cerr << "GpuTask " << name_ << ": waiting for the previous frame failed (device lost?)" << std::endl;
+			return false;
+		}
 		return true;
 	}
 
-	if (!graphicsPipelines_[0]->followWindowSize())
+	auto& pipeline = *graphicsPipelines_[0];
+	if (!pipeline.followWindowSize())
 		return false;
 
-	VkFence inFlightFence = graphicsPipelines_[0]->getInFlightFence();
-	if (inFlightFence != VK_NULL_HANDLE) {
-		vkWaitForFences(gpu_->device, 1, &inFlightFence, VK_TRUE, UINT64_MAX);
+	VkFence inFlightFence = pipeline.getInFlightFence();
+	if (inFlightFence != VK_NULL_HANDLE && vkWaitForFences(gpu_->device, 1, &inFlightFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+		std::cerr << "GpuTask " << name_ << ": waiting for the frame in flight failed (device lost?)" << std::endl;
+		return false;
 	}
 
-	VkSemaphore acquireSemaphore = graphicsPipelines_[0]->getImageAvailableSemaphore();
-
-	VkResult result =
-			vkAcquireNextImageKHR(gpu_->device, graphicsPipelines_[0]->getSwapchain(), UINT64_MAX, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);
+	VkResult result = vkAcquireNextImageKHR(gpu_->device, pipeline.getSwapchain(), UINT64_MAX, pipeline.getImageAvailableSemaphore(), VK_NULL_HANDLE,
+											&imageIndex);
 
 	if (result == VK_TIMEOUT) {
 		std::cerr << "Warning: Acquire image timeout!" << std::endl;
 		return false;
 	} else if (result == VK_ERROR_OUT_OF_DATE_KHR) {
-		graphicsPipelines_[0]->recreateSwapchain();
+		pipeline.recreateSwapchain();
 		return false;
 	} else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
 		std::cerr << "Failed to acquire swapchain image: " << result << std::endl;
 		return false;
 	}
 
-	auto& imagesInFlight = graphicsPipelines_[0]->imagesInFlight_;
-	if (imageIndex < imagesInFlight.size() && imagesInFlight[imageIndex] != VK_NULL_HANDLE) {
-		vkWaitForFences(gpu_->device, 1, &imagesInFlight[imageIndex], VK_TRUE, UINT64_MAX);
-	}
-
-	imagesInFlight[imageIndex] = inFlightFence;
-
-	if (inFlightFence != VK_NULL_HANDLE) {
-		vkResetFences(gpu_->device, 1, &inFlightFence);
+	// The image may still be drawn by an earlier frame that used another fence.
+	auto& imagesInFlight = pipeline.imagesInFlight_;
+	if (imageIndex < imagesInFlight.size()) {
+		if (imagesInFlight[imageIndex] != VK_NULL_HANDLE && imagesInFlight[imageIndex] != inFlightFence)
+			vkWaitForFences(gpu_->device, 1, &imagesInFlight[imageIndex], VK_TRUE, UINT64_MAX);
+		imagesInFlight[imageIndex] = inFlightFence;
 	}
 	return true;
 }
 
 bool GpuTask::submitFrame(VkCommandBuffer commandBuffer, uint32_t imageIndex, bool usesSwapchain) {
+	const VkQueue submitQueue = queue();
+	if (submitQueue == VK_NULL_HANDLE) {
+		std::cerr << "Failed to submit queue: no available graphics or compute queue" << std::endl;
+		if (usesSwapchain)
+			abortFrame(imageIndex);
+		return false;
+	}
+
 	VkSubmitInfo submitInfo{};
 	submitInfo.sType			  = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submitInfo.commandBufferCount = 1;
 	submitInfo.pCommandBuffers	  = &commandBuffer;
-
-	VkQueue queue = VK_NULL_HANDLE;
-	if (!graphicsPipelines_.empty()) {
-		if (!gpu_->graphicsQueues.empty()) {
-			queue = gpu_->graphicsQueues[0];
-		}
-	} else {
-		if (!gpu_->computeQueues.empty()) {
-			queue = gpu_->computeQueues[0];
-		} else if (!gpu_->graphicsQueues.empty()) {
-			queue = gpu_->graphicsQueues[0];
-		}
-	}
-
-	if (queue == VK_NULL_HANDLE) {
-		std::cerr << "Failed to submit queue: no available graphics or compute queue" << std::endl;
-		return false;
-	}
-
-	std::lock_guard<std::mutex> lock(gpu_->queueMutex);
 
 	VkSemaphore			 waitSemaphore	 = VK_NULL_HANDLE;
 	VkSemaphore			 signalSemaphore = VK_NULL_HANDLE;
@@ -87,28 +78,33 @@ bool GpuTask::submitFrame(VkCommandBuffer commandBuffer, uint32_t imageIndex, bo
 		waitSemaphore	= graphicsPipelines_[0]->getImageAvailableSemaphore();
 		signalSemaphore = graphicsPipelines_[0]->getRenderFinishedSemaphore(imageIndex);
 
-		submitInfo.waitSemaphoreCount = 1;
-		submitInfo.pWaitSemaphores	  = &waitSemaphore;
-		submitInfo.pWaitDstStageMask  = &waitStage;
-
+		submitInfo.waitSemaphoreCount	= 1;
+		submitInfo.pWaitSemaphores		= &waitSemaphore;
+		submitInfo.pWaitDstStageMask	= &waitStage;
 		submitInfo.signalSemaphoreCount = 1;
 		submitInfo.pSignalSemaphores	= &signalSemaphore;
 	}
 
-	VkFence submitFence = usesSwapchain ? graphicsPipelines_[0]->getInFlightFence() : fence_;
+	VkFence submitFence = usesSwapchain ? graphicsPipelines_[0]->getInFlightFence() : fence_.get();
 
-	if (!usesSwapchain && submitFence != VK_NULL_HANDLE) {
-		vkResetFences(gpu_->device, 1, &submitFence);
-	}
+	{
+		std::lock_guard<std::mutex> lock(gpu_->queueMutex);
+		if (submitFence != VK_NULL_HANDLE)
+			vkResetFences(gpu_->device, 1, &submitFence);
 
-	VkResult submitResult = vkQueueSubmit(queue, 1, &submitInfo, submitFence);
-	if (submitResult != VK_SUCCESS) {
-		std::cerr << "Failed to submit queue: " << submitResult << std::endl;
-		return false;
+		VkResult submitResult = vkQueueSubmit(submitQueue, 1, &submitInfo, submitFence);
+		if (submitResult != VK_SUCCESS) {
+			std::cerr << "Failed to submit queue: " << submitResult << std::endl;
+			// An empty submit signals the fence again, so that the next wait returns.
+			if (submitFence != VK_NULL_HANDLE)
+				vkQueueSubmit(submitQueue, 0, nullptr, submitFence);
+			return false;
+		}
 	}
 
 	if (usesSwapchain) {
-		VkSwapchainKHR swapchain = graphicsPipelines_[0]->getSwapchain();
+		auto&		   pipeline	 = *graphicsPipelines_[0];
+		VkSwapchainKHR swapchain = pipeline.getSwapchain();
 
 		VkPresentInfoKHR presentInfo{};
 		presentInfo.sType			   = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -118,17 +114,57 @@ bool GpuTask::submitFrame(VkCommandBuffer commandBuffer, uint32_t imageIndex, bo
 		presentInfo.pSwapchains		   = &swapchain;
 		presentInfo.pImageIndices	   = &imageIndex;
 
-		VkQueue presentQueue = gpu_->getPresentQueue();
-		if (presentQueue != VK_NULL_HANDLE) {
-			VkResult presentResult = vkQueuePresentKHR(presentQueue, &presentInfo);
-			if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR) {
-				graphicsPipelines_[0]->recreateSwapchain();
-			} else if (presentResult != VK_SUCCESS) {
-				std::cerr << "Failed to present swapchain image" << std::endl;
-			}
+		VkResult presentResult = VK_ERROR_UNKNOWN;
+		{
+			std::lock_guard<std::mutex> lock(gpu_->queueMutex);
+			presentResult = vkQueuePresentKHR(gpu_->getPresentQueue(), &presentInfo);
 		}
-
-		graphicsPipelines_[0]->advanceFrame();
+		pipeline.advanceFrame();
+		if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR) {
+			pipeline.recreateSwapchain();
+		} else if (presentResult != VK_SUCCESS) {
+			std::cerr << "Failed to present swapchain image" << std::endl;
+		}
 	}
 	return true;
+}
+
+void GpuTask::abortFrame(uint32_t imageIndex) {
+	auto& pipeline = *graphicsPipelines_[0];
+
+	VkSemaphore			 waitSemaphore	 = pipeline.getImageAvailableSemaphore();
+	VkSemaphore			 signalSemaphore = pipeline.getRenderFinishedSemaphore(imageIndex);
+	VkPipelineStageFlags waitStage		 = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	VkFence				 fence			 = pipeline.getInFlightFence();
+
+	// Nothing is drawn: the semaphores and the fence go through an empty submit, and the image is
+	// presented as it is so that it can be acquired again.
+	VkSubmitInfo submitInfo{};
+	submitInfo.sType				= VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.waitSemaphoreCount	= 1;
+	submitInfo.pWaitSemaphores		= &waitSemaphore;
+	submitInfo.pWaitDstStageMask	= &waitStage;
+	submitInfo.signalSemaphoreCount = 1;
+	submitInfo.pSignalSemaphores	= &signalSemaphore;
+
+	VkSwapchainKHR	 swapchain = pipeline.getSwapchain();
+	VkPresentInfoKHR presentInfo{};
+	presentInfo.sType			   = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+	presentInfo.waitSemaphoreCount = 1;
+	presentInfo.pWaitSemaphores	   = &signalSemaphore;
+	presentInfo.swapchainCount	   = 1;
+	presentInfo.pSwapchains		   = &swapchain;
+	presentInfo.pImageIndices	   = &imageIndex;
+
+	const VkQueue graphicsQueue = gpu_->getGraphicsQueue();
+	if (graphicsQueue == VK_NULL_HANDLE)
+		return;
+	std::lock_guard<std::mutex> lock(gpu_->queueMutex);
+	if (fence != VK_NULL_HANDLE)
+		vkResetFences(gpu_->device, 1, &fence);
+	if (vkQueueSubmit(graphicsQueue, 1, &submitInfo, fence) == VK_SUCCESS)
+		vkQueuePresentKHR(graphicsQueue, &presentInfo);
+	else if (fence != VK_NULL_HANDLE)
+		vkQueueSubmit(graphicsQueue, 0, nullptr, fence); // signaled again: the next wait returns
+	pipeline.advanceFrame();
 }

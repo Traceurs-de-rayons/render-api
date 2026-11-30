@@ -1,14 +1,12 @@
 #include "gpuTask.hpp"
 
 #include "buffer/buffer.hpp"
-#include "createDescriptorSetLayout.hpp"
 #include "descriptor/descriptorSetManager.hpp"
 #include "pipeline/computePipeline.hpp"
 #include "pipeline/graphicsPipeline.hpp"
 #include "query/queryPool.hpp"
 #include "renderDevice.hpp"
 
-#include <SDL_timer.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -26,11 +24,15 @@
 using namespace renderApi::gpuTask;
 using namespace renderApi;
 
-GpuTask::GpuTask(const std::string& name, device::GPU* gpu)
-	: name_(name), gpu_(gpu), descriptorPool_(VK_NULL_HANDLE), descriptorSet_(VK_NULL_HANDLE), descriptorSetLayout_(VK_NULL_HANDLE),
-	  commandPool_(VK_NULL_HANDLE), fence_(VK_NULL_HANDLE), isBuilt_(false) {}
+GpuTask::GpuTask(const std::string& name, device::GPU* gpu) : name_(name), gpu_(gpu) {}
 
-GpuTask::~GpuTask() { destroy(); }
+// The GPU thread must not run a task being destroyed: it runs and waits for tasks under the
+// task lock, so once unregistered it is done with this one.
+GpuTask::~GpuTask() {
+	unregisterFromGPU();
+	wait();
+	destroy();
+}
 
 void GpuTask::addBuffer(Buffer* buffer, VkShaderStageFlags stageFlags) {
 	if (isBuilt_) {
@@ -59,6 +61,7 @@ void GpuTask::setIndexBuffer(Buffer* buffer, VkIndexType indexType) {
 }
 
 void GpuTask::setDrawParams(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
 	vertexCount_   = vertexCount;
 	instanceCount_ = instanceCount;
 	firstVertex_   = firstVertex;
@@ -66,6 +69,7 @@ void GpuTask::setDrawParams(uint32_t vertexCount, uint32_t instanceCount, uint32
 }
 
 void GpuTask::setIndexedDrawParams(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
 	indexCount_	   = indexCount;
 	instanceCount_ = instanceCount;
 	firstIndex_	   = firstIndex;
@@ -74,11 +78,13 @@ void GpuTask::setIndexedDrawParams(uint32_t indexCount, uint32_t instanceCount, 
 }
 
 void GpuTask::setIndirectDrawBuffer(Buffer* buffer, uint32_t drawCount) {
-	indirectBuffer_	  = buffer;
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	indirectBuffer_	   = buffer;
 	indirectDrawCount_ = drawCount;
 }
 
 void GpuTask::setMeshTaskCount(uint32_t x, uint32_t y, uint32_t z) {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
 	meshTaskCountX_ = x;
 	meshTaskCountY_ = y;
 	meshTaskCountZ_ = z;
@@ -108,71 +114,71 @@ void GpuTask::clearBuffers() {
 }
 
 void GpuTask::pushConstants(VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void* data) {
-	PushConstantData pcData;
-	pcData.stageFlags = stageFlags;
-	pcData.offset	  = offset;
-	pcData.size		  = size;
-	pcData.data.resize(size);
-	memcpy(pcData.data.data(), data, size);
-
-	pushConstants_.clear();
-	pushConstants_.push_back(pcData);
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	auto it = std::find_if(pushConstants_.begin(), pushConstants_.end(),
+						   [&](const PushConstantData& pc) { return pc.stageFlags == stageFlags && pc.offset == offset; });
+	if (it == pushConstants_.end())
+		it = pushConstants_.insert(pushConstants_.end(), PushConstantData{stageFlags, offset, 0, {}});
+	it->size = size;
+	it->data.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
 }
 
-void GpuTask::addRecordingCallback(RecordingCallback callback) { recordingCallbacks_.push_back(callback); }
+void GpuTask::clearPushConstants() {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	pushConstants_.clear();
+}
 
-void GpuTask::clearRecordingCallbacks() { recordingCallbacks_.clear(); }
+void GpuTask::setClearColor(float r, float g, float b, float a) {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	clearColor_ = {{r, g, b, a}};
+}
 
-void GpuTask::addRenderPassCallback(RecordingCallback callback) { renderPassCallbacks_.push_back(callback); }
+void GpuTask::addRecordingCallback(RecordingCallback callback) {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	recordingCallbacks_.push_back(std::move(callback));
+}
 
-void GpuTask::clearRenderPassCallbacks() { renderPassCallbacks_.clear(); }
+void GpuTask::clearRecordingCallbacks() {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	recordingCallbacks_.clear();
+}
+
+void GpuTask::addRenderPassCallback(RecordingCallback callback) {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	renderPassCallbacks_.push_back(std::move(callback));
+}
+
+void GpuTask::clearRenderPassCallbacks() {
+	std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+	renderPassCallbacks_.clear();
+}
 
 void GpuTask::beginDefaultRenderPass(VkCommandBuffer commandBuffer, uint32_t imageIndex) {
 	if (graphicsPipelines_.empty()) {
 		std::cerr << "GpuTask: No graphics pipeline available for render pass" << std::endl;
 		return;
 	}
-
-	std::vector<VkClearValue> clearValues(2);
-	clearValues[0].color		= {{0.2f, 0.2f, 0.2f, 1.0f}};
-	clearValues[1].depthStencil = {1.0f, 0};
-
-	VkRenderPassBeginInfo renderPassInfo{};
-	renderPassInfo.sType			 = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	renderPassInfo.renderPass		 = graphicsPipelines_[0]->getRenderPass();
-	renderPassInfo.framebuffer		 = graphicsPipelines_[0]->getSwapchainFramebuffer(imageIndex);
-	renderPassInfo.renderArea.offset = {0, 0};
-	renderPassInfo.renderArea.extent = {graphicsPipelines_[0]->getWidth(), graphicsPipelines_[0]->getHeight()};
-	renderPassInfo.clearValueCount	 = static_cast<uint32_t>(clearValues.size());
-	renderPassInfo.pClearValues		 = clearValues.data();
-
-	vkCmdBeginRenderPass(commandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+	const bool usesSwapchain = graphicsPipelines_[0]->getSwapchain() != VK_NULL_HANDLE;
+	beginGraphicsRenderPass(commandBuffer, imageIndex, usesSwapchain, VK_SUBPASS_CONTENTS_INLINE);
 }
 
 void GpuTask::endDefaultRenderPass(VkCommandBuffer commandBuffer) { vkCmdEndRenderPass(commandBuffer); }
 
-descriptor::DescriptorSetManager* GpuTask::getDescriptorManager() {
-	if (!descriptorManager_) {
-		descriptorManager_ = std::make_unique<descriptor::DescriptorSetManager>();
-	}
-	return descriptorManager_.get();
-}
+descriptor::DescriptorSetManager* GpuTask::getDescriptorManager() { return &descriptorManager_; }
 
 void GpuTask::enableDescriptorManager(bool enable) { useDescriptorManager_ = enable; }
 
 query::QueryPool* GpuTask::createQueryPool(uint32_t queryCount) {
-	if (!queryPool_) {
-		queryPool_ = std::make_unique<query::QueryPool>();
-		if (!queryPool_->create(gpu_, query::QueryType::TIMESTAMP, queryCount)) {
-			std::cerr << "Failed to create query pool" << std::endl;
-			queryPool_.reset();
-			return nullptr;
-		}
-	}
-	return queryPool_.get();
+	if (!queryPool_.isValid())
+		queryPool_ = query::createTimestampPool(gpu_, queryCount, maxFramesInFlight_); // a range per frame in flight
+	return queryPool_.isValid() ? &queryPool_ : nullptr;
 }
 
 ComputePipeline* GpuTask::createComputePipeline(const std::string& name) {
+	if (isBuilt_) {
+		std::cerr << "GpuTask " << name_ << ": cannot add a pipeline to a built task. Call destroy() first." << std::endl;
+		return nullptr;
+	}
 	auto  pipeline = std::make_unique<ComputePipeline>(gpu_, name);
 	auto* ptr	   = pipeline.get();
 	pipelines_.push_back(std::move(pipeline));
@@ -180,22 +186,35 @@ ComputePipeline* GpuTask::createComputePipeline(const std::string& name) {
 }
 
 GraphicsPipeline* GpuTask::createGraphicsPipeline(const std::string& name) {
+	if (isBuilt_) {
+		std::cerr << "GpuTask " << name_ << ": cannot add a pipeline to a built task. Call destroy() first." << std::endl;
+		return nullptr;
+	}
 	auto  pipeline = std::make_unique<GraphicsPipeline>(gpu_, name);
 	auto* ptr	   = pipeline.get();
 	graphicsPipelines_.push_back(std::move(pipeline));
 	return ptr;
 }
 
+void GpuTask::waitOffscreenFrame() {
+	if (gpu_ && gpu_->device && fence_ != VK_NULL_HANDLE)
+		vkWaitForFences(gpu_->device, 1, fence_.ptr(), VK_TRUE, UINT64_MAX);
+}
+
 void GpuTask::wait() {
-	if (gpu_ && gpu_->device && fence_ != VK_NULL_HANDLE) {
-		vkWaitForFences(gpu_->device, 1, &fence_, VK_TRUE, UINT64_MAX);
-	}
+	if (!gpu_ || !gpu_->device)
+		return;
+	if (fence_ != VK_NULL_HANDLE)
+		vkWaitForFences(gpu_->device, 1, fence_.ptr(), VK_TRUE, UINT64_MAX);
+	for (auto& pipeline : graphicsPipelines_)
+		pipeline->waitFramesInFlight();
 }
 
 void GpuTask::pause() {
 	setEnabled(false);
-	wait();
+	// A frame being recorded ends first; then the frames it and the others submitted are waited for.
 	std::lock_guard<std::mutex> lock(executionMutex_);
+	wait();
 }
 
 void GpuTask::registerWithGPU() {
@@ -221,9 +240,7 @@ void GpuTask::unregisterFromGPU() {
 	}
 
 	const auto lock = gpu_->lockTasks();
-
-	auto it = std::find(gpu_->GpuTasks.begin(), gpu_->GpuTasks.end(), this);
-	if (it != gpu_->GpuTasks.end()) {
+	auto	   it	= std::find(gpu_->GpuTasks.begin(), gpu_->GpuTasks.end(), this);
+	if (it != gpu_->GpuTasks.end())
 		gpu_->GpuTasks.erase(it);
-	}
 }

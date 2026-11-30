@@ -6,50 +6,10 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <vulkan/vulkan_core.h>
 
 using namespace renderApi;
-
-Image::Image()
-	: gpu_(nullptr), image_(VK_NULL_HANDLE), imageView_(VK_NULL_HANDLE), memory_(VK_NULL_HANDLE), format_(VK_FORMAT_UNDEFINED), width_(0),
-	  height_(0), depth_(0), mipLevels_(1), arrayLayers_(1), type_(ImageType::IMAGE_2D), usage_(ImageUsage::TEXTURE),
-	  currentLayout_(ImageLayout::UNDEFINED), aspectMask_(VK_IMAGE_ASPECT_COLOR_BIT) {}
-
-Image::~Image() { destroy(); }
-
-Image::Image(Image&& other) noexcept
-	: gpu_(other.gpu_), image_(other.image_), imageView_(other.imageView_), memory_(other.memory_), format_(other.format_), width_(other.width_),
-	  height_(other.height_), depth_(other.depth_), mipLevels_(other.mipLevels_), arrayLayers_(other.arrayLayers_), type_(other.type_),
-	  usage_(other.usage_), currentLayout_(other.currentLayout_), aspectMask_(other.aspectMask_) {
-	other.image_	 = VK_NULL_HANDLE;
-	other.imageView_ = VK_NULL_HANDLE;
-	other.memory_	 = VK_NULL_HANDLE;
-}
-
-Image& Image::operator=(Image&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		gpu_		   = other.gpu_;
-		image_		   = other.image_;
-		imageView_	   = other.imageView_;
-		memory_		   = other.memory_;
-		format_		   = other.format_;
-		width_		   = other.width_;
-		height_		   = other.height_;
-		depth_		   = other.depth_;
-		mipLevels_	   = other.mipLevels_;
-		arrayLayers_   = other.arrayLayers_;
-		type_		   = other.type_;
-		usage_		   = other.usage_;
-		currentLayout_ = other.currentLayout_;
-		aspectMask_	   = other.aspectMask_;
-
-		other.image_	 = VK_NULL_HANDLE;
-		other.imageView_ = VK_NULL_HANDLE;
-		other.memory_	 = VK_NULL_HANDLE;
-	}
-	return *this;
-}
 
 VkImageUsageFlags Image::getVkUsageFlags() const {
 	VkImageUsageFlags flags = 0;
@@ -85,10 +45,55 @@ VkImageUsageFlags Image::getVkUsageFlags() const {
 
 VkImageAspectFlags Image::getAspectMask() const {
 	if (format_ == VK_FORMAT_D32_SFLOAT || format_ == VK_FORMAT_D32_SFLOAT_S8_UINT || format_ == VK_FORMAT_D24_UNORM_S8_UINT ||
-		format_ == VK_FORMAT_D16_UNORM) {
+		format_ == VK_FORMAT_X8_D24_UNORM_PACK32 || format_ == VK_FORMAT_D16_UNORM || format_ == VK_FORMAT_D16_UNORM_S8_UINT) {
 		return VK_IMAGE_ASPECT_DEPTH_BIT;
 	}
 	return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+VkImageAspectFlags Image::getBarrierAspect() const {
+	if (format_ == VK_FORMAT_D32_SFLOAT_S8_UINT || format_ == VK_FORMAT_D24_UNORM_S8_UINT || format_ == VK_FORMAT_D16_UNORM_S8_UINT)
+		return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	return aspectMask_;
+}
+
+uint32_t renderApi::formatBytesPerPixel(VkFormat format) {
+	switch (format) {
+	case VK_FORMAT_R8_UNORM:
+	case VK_FORMAT_R8_UINT:
+	case VK_FORMAT_R8_SRGB:
+		return 1;
+	case VK_FORMAT_R8G8_UNORM:
+	case VK_FORMAT_R16_SFLOAT:
+	case VK_FORMAT_R16_UINT:
+	case VK_FORMAT_R16_UNORM:
+	case VK_FORMAT_D16_UNORM:
+		return 2;
+	case VK_FORMAT_R8G8B8A8_UNORM:
+	case VK_FORMAT_R8G8B8A8_SRGB:
+	case VK_FORMAT_B8G8R8A8_UNORM:
+	case VK_FORMAT_B8G8R8A8_SRGB:
+	case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+	case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+	case VK_FORMAT_R16G16_SFLOAT:
+	case VK_FORMAT_R32_SFLOAT:
+	case VK_FORMAT_R32_UINT:
+	case VK_FORMAT_D32_SFLOAT:
+		return 4;
+	case VK_FORMAT_R16G16B16A16_SFLOAT:
+	case VK_FORMAT_R16G16B16A16_UNORM:
+	case VK_FORMAT_R32G32_SFLOAT:
+		return 8;
+	case VK_FORMAT_R32G32B32A32_SFLOAT:
+	case VK_FORMAT_R32G32B32A32_UINT:
+		return 16;
+	default:
+		return 0;
+	}
+}
+
+size_t Image::levelZeroSize() const {
+	return static_cast<size_t>(width_) * height_ * depth_ * arrayLayers_ * formatBytesPerPixel(format_);
 }
 
 VkImageLayout Image::convertLayout(ImageLayout layout) const {
@@ -113,9 +118,7 @@ VkImageLayout Image::convertLayout(ImageLayout layout) const {
 	return VK_IMAGE_LAYOUT_UNDEFINED;
 }
 
-bool Image::create(device::GPU* gpu, const ImageCreateInfo& info) {
-	destroy();
-
+Image::Image(device::GPU* gpu, const ImageCreateInfo& info) {
 	gpu_		 = gpu;
 	width_		 = info.width;
 	height_		 = info.height;
@@ -127,10 +130,10 @@ bool Image::create(device::GPU* gpu, const ImageCreateInfo& info) {
 	usage_		 = info.usage;
 	aspectMask_	 = getAspectMask();
 
-	if (!gpu_ || !gpu_->device) {
-		std::cerr << "GPU not initialized" << std::endl;
-		return false;
-	}
+	if (!gpu_ || !gpu_->device)
+		throw std::runtime_error("Image: GPU not initialized");
+	if (type_ == ImageType::CUBE && (arrayLayers_ == 0 || arrayLayers_ % 6 != 0))
+		throw std::runtime_error("Image: a cube image has 6 layers per cube");
 
 	VkImageType imageType = VK_IMAGE_TYPE_2D;
 	switch (type_) {
@@ -162,10 +165,8 @@ bool Image::create(device::GPU* gpu, const ImageCreateInfo& info) {
 	imageInfo.samples	   = info.samples;
 	imageInfo.flags		   = (type_ == ImageType::CUBE) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
 
-	if (vkCreateImage(gpu_->device, &imageInfo, nullptr, &image_) != VK_SUCCESS) {
-		std::cerr << "Failed to create image" << std::endl;
-		return false;
-	}
+	if (vkCreateImage(gpu_->device, &imageInfo, nullptr, image_.replace(gpu_->device)) != VK_SUCCESS)
+		throw std::runtime_error("Image: failed to create the image");
 
 	VkMemoryRequirements memRequirements;
 	vkGetImageMemoryRequirements(gpu_->device, image_, &memRequirements);
@@ -173,17 +174,14 @@ bool Image::create(device::GPU* gpu, const ImageCreateInfo& info) {
 	VkMemoryAllocateInfo allocInfo{};
 	allocInfo.sType			 = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocInfo.allocationSize = memRequirements.size;
-	allocInfo.memoryTypeIndex =
-			device::findMemoryType(gpu_->physicalDevice, memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	allocInfo.memoryTypeIndex = gpu_->findMemoryTypeIndex(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (allocInfo.memoryTypeIndex == UINT32_MAX)
+		throw std::runtime_error("Image: no device-local memory type for it");
 
-	if (vkAllocateMemory(gpu_->device, &allocInfo, nullptr, &memory_) != VK_SUCCESS) {
-		std::cerr << "Failed to allocate image memory" << std::endl;
-		vkDestroyImage(gpu_->device, image_, nullptr);
-		image_ = VK_NULL_HANDLE;
-		return false;
-	}
-
-	vkBindImageMemory(gpu_->device, image_, memory_, 0);
+	if (vkAllocateMemory(gpu_->device, &allocInfo, nullptr, memory_.replace(gpu_->device)) != VK_SUCCESS)
+		throw std::runtime_error("Image: failed to allocate its memory");
+	if (vkBindImageMemory(gpu_->device, image_, memory_, 0) != VK_SUCCESS)
+		throw std::runtime_error("Image: failed to bind its memory");
 
 	VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
 	switch (type_) {
@@ -212,36 +210,28 @@ bool Image::create(device::GPU* gpu, const ImageCreateInfo& info) {
 	viewInfo.subresourceRange.baseArrayLayer = 0;
 	viewInfo.subresourceRange.layerCount	= arrayLayers_;
 
-	if (vkCreateImageView(gpu_->device, &viewInfo, nullptr, &imageView_) != VK_SUCCESS) {
-		std::cerr << "Failed to create image view" << std::endl;
-		destroy();
-		return false;
+	if (vkCreateImageView(gpu_->device, &viewInfo, nullptr, imageView_.replace(gpu_->device)) != VK_SUCCESS)
+		throw std::runtime_error("Image: failed to create the view");
+	// The mip levels are made by uploadDataStaged(), which also takes the image out of UNDEFINED.
+}
+
+Image renderApi::createImage2D(device::GPU* gpu, uint32_t width, uint32_t height, VkFormat format, ImageUsage usage) {
+	ImageCreateInfo info{};
+	info.width	= width;
+	info.height = height;
+	info.format = format;
+	info.usage	= usage;
+	info.type	= ImageType::IMAGE_2D;
+	try {
+		return Image(gpu, info);
+	} catch (const std::exception& e) {
+		std::cerr << e.what() << std::endl;
+		return Image();
 	}
-
-	currentLayout_ = ImageLayout::UNDEFINED;
-
-	if (info.generateMipmaps && mipLevels_ > 1) {
-		transitionLayout(ImageLayout::TRANSFER_DST);
-	}
-
-	return true;
 }
 
 void Image::destroy() {
-	if (!gpu_ || !gpu_->device) return;
-
-	if (imageView_ != VK_NULL_HANDLE) {
-		vkDestroyImageView(gpu_->device, imageView_, nullptr);
-		imageView_ = VK_NULL_HANDLE;
-	}
-
-	if (image_ != VK_NULL_HANDLE) {
-		vkDestroyImage(gpu_->device, image_, nullptr);
-		image_ = VK_NULL_HANDLE;
-	}
-
-	if (memory_ != VK_NULL_HANDLE) {
-		vkFreeMemory(gpu_->device, memory_, nullptr);
-		memory_ = VK_NULL_HANDLE;
-	}
+	imageView_.reset();
+	image_.reset();
+	memory_.reset();
 }

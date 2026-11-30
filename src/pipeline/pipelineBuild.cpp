@@ -18,42 +18,51 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 		return false;
 	}
 
-	if (shaderStages_.empty()) {
+	const bool meshPath = useMeshShader_ && meshShader_ != VK_NULL_HANDLE;
+	if (useMeshShader_ && !gpu_->meshShaderSupported) {
+		std::cerr << "GraphicsPipeline: Mesh shader requested but not supported by device, using the vertex shader" << std::endl;
+		useMeshShader_ = false;
+	}
+	if (!(meshPath && gpu_->meshShaderSupported) && vertexShader_ == VK_NULL_HANDLE) {
 		std::cerr << "GraphicsPipeline: No shaders set" << std::endl;
 		return false;
 	}
 
-	if (useMeshShader_ && !gpu_->meshShaderSupported) {
-		std::cerr << "GraphicsPipeline: Mesh shader requested but not supported by device. Falling back to classic pipeline." << std::endl;
-		std::cerr << "  To use mesh shaders, please ensure your GPU supports VK_EXT_mesh_shader" << std::endl;
-
-		useMeshShader_ = false;
-
-		std::vector<VkPipelineShaderStageCreateInfo> classicStages;
-		for (const auto& stage : shaderStages_) {
-			if (stage.stage == VK_SHADER_STAGE_VERTEX_BIT || stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
-				classicStages.push_back(stage);
-			}
-		}
-
-		shaderStages_ = classicStages;
-
-		if (shaderStages_.empty()) {
-			std::cerr << "GraphicsPipeline: No classic shaders available after fallback" << std::endl;
+	// Drawn in the render pass of another pipeline: no render pass, images or swapchain of its own,
+	// and its size (the viewport is set while recording, so a resize of the owner is followed).
+	if (passOwner_) {
+		if (passOwner_->renderPass_ == VK_NULL_HANDLE) {
+			std::cerr << "GraphicsPipeline: " << name_ << " shares a render pass that is not built" << std::endl;
 			return false;
 		}
+		width_				  = passOwner_->width_;
+		height_				  = passOwner_->height_;
+		colorAttachmentCount_ = passOwner_->colorAttachmentCount_;
+		colorFormats_		  = passOwner_->colorFormats_;
+		multisampling_.rasterizationSamples = passOwner_->multisampling_.rasterizationSamples;
+		dynamicViewport_	  = true;
+		setViewport(width_, height_);
+		return createLayoutAndPipeline(descriptorSetLayout);
 	}
 
-	width_ = width;
-	height_ = height;
-
-	if (outputTarget_ == OutputTarget::SDL_SURFACE && surface_ != VK_NULL_HANDLE) {
-		if (!createSwapchain()) {
+	if (outputTarget_ == OutputTarget::SURFACE) {
+		if (colorAttachmentCount_ != 1) {
+			std::cerr << "GraphicsPipeline: a SURFACE target has one color attachment (the swapchain image)" << std::endl;
 			return false;
 		}
+		if (surface_ == VK_NULL_HANDLE) {
+			std::cerr << "GraphicsPipeline: SURFACE target without a surface (setSurface)" << std::endl;
+			return false;
+		}
+		// The swapchain sets width_ and height_ to its own size: everything below follows it.
+		if (!createSwapchain())
+			return false;
+	} else {
+		width_	= width;
+		height_ = height;
 	}
 
-	setViewport(width, height);
+	setViewport(width_, height_);
 
 	std::vector<VkAttachmentDescription> colorAttachments(colorAttachmentCount_);
 	std::vector<VkAttachmentReference>	 colorAttachmentRefs(colorAttachmentCount_);
@@ -66,7 +75,7 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 		colorAttachments[i].stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		colorAttachments[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 		colorAttachments[i].initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
-		colorAttachments[i].finalLayout	   = (outputTarget_ == OutputTarget::SDL_SURFACE) ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_GENERAL;
+		colorAttachments[i].finalLayout	   = (outputTarget_ == OutputTarget::SURFACE) ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_GENERAL;
 
 		colorAttachmentRefs[i].attachment = i;
 		colorAttachmentRefs[i].layout	  = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -114,33 +123,22 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 	renderPassInfo.dependencyCount = 1;
 	renderPassInfo.pDependencies   = &dependency;
 
-	if (vkCreateRenderPass(gpu_->device, &renderPassInfo, nullptr, &renderPass_) != VK_SUCCESS) {
+	if (vkCreateRenderPass(gpu_->device, &renderPassInfo, nullptr, renderPass_.replace(gpu_->device)) != VK_SUCCESS) {
 		std::cerr << "GraphicsPipeline: Failed to create render pass" << std::endl;
 		return false;
 	}
 
-	if (!createAttachments(width, height))
+	// The swapchain framebuffers use the swapchain images and a depth image; the offscreen ones their own images.
+	if (outputTarget_ == OutputTarget::SURFACE) {
+		if (!createDepthResources() || !createSwapchainFramebuffers())
+			return false;
+	} else if (!createAttachments(width_, height_)) {
 		return false;
-
-	if (!vertexAttributes_.empty() || !vertexBindings_.empty()) {
-		vertexInputInfo_.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexAttributes_.size());
-		vertexInputInfo_.pVertexAttributeDescriptions	 = vertexAttributes_.data();
-		vertexInputInfo_.vertexBindingDescriptionCount	 = static_cast<uint32_t>(vertexBindings_.size());
-		vertexInputInfo_.pVertexBindingDescriptions		 = vertexBindings_.data();
-	} else {
-		vertexInputInfo_.vertexAttributeDescriptionCount = 0;
-		vertexInputInfo_.pVertexAttributeDescriptions	 = nullptr;
-		vertexInputInfo_.vertexBindingDescriptionCount	 = 0;
-		vertexInputInfo_.pVertexBindingDescriptions		 = nullptr;
 	}
+	return createLayoutAndPipeline(descriptorSetLayout);
+}
 
-	std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments(colorAttachmentCount_);
-	for (uint32_t i = 0; i < colorAttachmentCount_; ++i) {
-		colorBlendAttachments[i] = colorBlendAttachment_;
-	}
-	colorBlending_.attachmentCount = colorAttachmentCount_;
-	colorBlending_.pAttachments	   = colorBlendAttachments.data();
-
+bool GraphicsPipeline::createLayoutAndPipeline(VkDescriptorSetLayout descriptorSetLayout) {
 	VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
 	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	if (descriptorSetLayout != VK_NULL_HANDLE) {
@@ -153,18 +151,59 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 	pipelineLayoutInfo.pushConstantRangeCount = static_cast<uint32_t>(pushConstantRanges_.size());
 	pipelineLayoutInfo.pPushConstantRanges	  = pushConstantRanges_.empty() ? nullptr : pushConstantRanges_.data();
 
-	if (vkCreatePipelineLayout(gpu_->device, &pipelineLayoutInfo, nullptr, &pipelineLayout_) != VK_SUCCESS) {
+	if (vkCreatePipelineLayout(gpu_->device, &pipelineLayoutInfo, nullptr, pipelineLayout_.replace(gpu_->device)) != VK_SUCCESS) {
 		std::cerr << "GraphicsPipeline: Failed to create pipeline layout" << std::endl;
 		return false;
 	}
 
+	if (!createPipelineObject()) {
+		pipelineLayout_.reset();
+		return false;
+	}
+	return true;
+}
+
+bool GraphicsPipeline::createPipelineObject() {
+	vertexInputInfo_.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexAttributes_.size());
+	vertexInputInfo_.pVertexAttributeDescriptions	 = vertexAttributes_.empty() ? nullptr : vertexAttributes_.data();
+	vertexInputInfo_.vertexBindingDescriptionCount	 = static_cast<uint32_t>(vertexBindings_.size());
+	vertexInputInfo_.pVertexBindingDescriptions		 = vertexBindings_.empty() ? nullptr : vertexBindings_.data();
+
+	colorBlendAttachments_.assign(colorAttachmentCount_, colorBlendAttachment_);
+	colorBlending_.attachmentCount = colorAttachmentCount_;
+	colorBlending_.pAttachments	   = colorBlendAttachments_.data();
+
+	viewportInfo_.pViewports = &viewport_;
+	viewportInfo_.pScissors	 = &scissor_;
+
+	// The stages come from the modules set now: a shader set twice is in once.
+	std::vector<VkPipelineShaderStageCreateInfo> stages;
+	auto addStage = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
+		if (module == VK_NULL_HANDLE)
+			return;
+		VkPipelineShaderStageCreateInfo info{};
+		info.sType	= VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		info.stage	= stage;
+		info.module = module;
+		info.pName	= "main";
+		stages.push_back(info);
+	};
+	if (useMeshShader_ && meshShader_ != VK_NULL_HANDLE) {
+		addStage(VK_SHADER_STAGE_TASK_BIT_EXT, taskShader_);
+		addStage(VK_SHADER_STAGE_MESH_BIT_EXT, meshShader_);
+	} else {
+		addStage(VK_SHADER_STAGE_VERTEX_BIT, vertexShader_);
+	}
+	addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader_);
+
 	VkGraphicsPipelineCreateInfo pipelineInfo{};
 	pipelineInfo.sType		= VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-	pipelineInfo.stageCount = static_cast<uint32_t>(shaderStages_.size());
-	pipelineInfo.pStages	= shaderStages_.data();
+	pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
+	pipelineInfo.pStages	= stages.data();
 
-	pipelineInfo.pVertexInputState	 = &vertexInputInfo_;
-	pipelineInfo.pInputAssemblyState = &inputAssemblyInfo_;
+	const bool meshPipeline			 = useMeshShader_ && meshShader_ != VK_NULL_HANDLE;
+	pipelineInfo.pVertexInputState	 = meshPipeline ? nullptr : &vertexInputInfo_;
+	pipelineInfo.pInputAssemblyState = meshPipeline ? nullptr : &inputAssemblyInfo_;
 	pipelineInfo.pViewportState		 = &viewportInfo_;
 	pipelineInfo.pRasterizationState = &rasterizer_;
 	pipelineInfo.pMultisampleState	 = &multisampling_;
@@ -178,117 +217,27 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 	dynamicState.pDynamicStates	   = dynamicStates;
 	pipelineInfo.pDynamicState	   = dynamicViewport_ ? &dynamicState : nullptr;
 
-	pipelineInfo.layout				 = pipelineLayout_;
-	pipelineInfo.renderPass			 = renderPass_;
-	pipelineInfo.subpass			 = 0;
-	pipelineInfo.basePipelineHandle	 = VK_NULL_HANDLE;
+	pipelineInfo.layout				= pipelineLayout_;
+	pipelineInfo.renderPass			= getRenderPass();
+	pipelineInfo.subpass			= 0;
+	pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
-	std::cout << "GraphicsPipeline: Creating pipeline (stages=" << pipelineInfo.stageCount
-			  << ", descriptorSetLayout=" << (void*)descriptorSetLayout
-			  << ", vertexAttribs=" << vertexInputInfo_.vertexAttributeDescriptionCount
-			  << ")" << std::endl;
-
-	if (vkCreateGraphicsPipelines(gpu_->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create graphics pipeline" << std::endl;
-		vkDestroyPipelineLayout(gpu_->device, pipelineLayout_, nullptr);
-		pipelineLayout_ = VK_NULL_HANDLE;
+	if (vkCreateGraphicsPipelines(gpu_->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, pipeline_.replace(gpu_->device)) != VK_SUCCESS) {
+		std::cerr << "GraphicsPipeline: Failed to create graphics pipeline " << name_ << std::endl;
 		return false;
 	}
-
-	VkFenceCreateInfo fenceInfo{};
-	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-
-	if (vkCreateFence(gpu_->device, &fenceInfo, nullptr, &renderFence_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create render fence" << std::endl;
-		return false;
-	}
-
-	if (outputTarget_ == OutputTarget::SDL_SURFACE && surface_ != VK_NULL_HANDLE && swapchainFramebuffers_.empty()) {
-		swapchainFramebuffers_.resize(swapchainImageViews_.size());
-		for (size_t i = 0; i < swapchainImageViews_.size(); i++) {
-			std::vector<VkImageView> attachments = {swapchainImageViews_[i], depthImageView_};
-
-			VkFramebufferCreateInfo fbInfo{};
-			fbInfo.sType		   = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-			fbInfo.renderPass	   = renderPass_;
-			fbInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
-			fbInfo.pAttachments	   = attachments.data();
-			fbInfo.width		   = width_;
-			fbInfo.height		   = height_;
-			fbInfo.layers		   = 1;
-
-			if (vkCreateFramebuffer(gpu_->device, &fbInfo, nullptr, &swapchainFramebuffers_[i]) != VK_SUCCESS) {
-				std::cerr << "GraphicsPipeline: Failed to create swapchain framebuffer" << std::endl;
-				return false;
-			}
-		}
-	}
-
 	return true;
 }
+
 void GraphicsPipeline::destroy() {
-	if (!gpu_ || !gpu_->device) {
-		return;
-	}
-
-	if (renderFence_ != VK_NULL_HANDLE) {
-		vkDestroyFence(gpu_->device, renderFence_, nullptr);
-		renderFence_ = VK_NULL_HANDLE;
-	}
-
 	destroyAttachments();
-
-	if (renderPass_ != VK_NULL_HANDLE) {
-		vkDestroyRenderPass(gpu_->device, renderPass_, nullptr);
-		renderPass_ = VK_NULL_HANDLE;
-	}
-
-	if (pipeline_ != VK_NULL_HANDLE) {
-		vkDestroyPipeline(gpu_->device, pipeline_, nullptr);
-		pipeline_ = VK_NULL_HANDLE;
-	}
-
-	if (pipelineLayout_ != VK_NULL_HANDLE) {
-		vkDestroyPipelineLayout(gpu_->device, pipelineLayout_, nullptr);
-		pipelineLayout_ = VK_NULL_HANDLE;
-	}
-
+	pipeline_.reset();
+	pipelineLayout_.reset();
+	renderPass_.reset();
 	destroySwapchain();
-
-	for (auto& semaphore : imageAvailableSemaphores_) {
-		if (semaphore != VK_NULL_HANDLE) {
-			vkDestroySemaphore(gpu_->device, semaphore, nullptr);
-		}
-	}
 	imageAvailableSemaphores_.clear();
-
-	for (auto& semaphore : renderFinishedSemaphores_) {
-		if (semaphore != VK_NULL_HANDLE) {
-			vkDestroySemaphore(gpu_->device, semaphore, nullptr);
-		}
-	}
 	renderFinishedSemaphores_.clear();
-
-	for (auto& fence : inFlightFences_) {
-		if (fence != VK_NULL_HANDLE) {
-			vkDestroyFence(gpu_->device, fence, nullptr);
-		}
-	}
 	inFlightFences_.clear();
-
-	if (surface_ != VK_NULL_HANDLE) {
-		vkDestroySurfaceKHR(gpu_->instance, surface_, nullptr);
-		surface_ = VK_NULL_HANDLE;
-	}
-
-	if (vertexShader_ != VK_NULL_HANDLE) {
-		vkDestroyShaderModule(gpu_->device, vertexShader_, nullptr);
-		vertexShader_ = VK_NULL_HANDLE;
-	}
-
-	if (fragmentShader_ != VK_NULL_HANDLE) {
-		vkDestroyShaderModule(gpu_->device, fragmentShader_, nullptr);
-		fragmentShader_ = VK_NULL_HANDLE;
-	}
+	imagesInFlight_.clear();
+	currentFrame_ = 0;
 }

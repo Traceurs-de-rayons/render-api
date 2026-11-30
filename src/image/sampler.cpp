@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <vulkan/vulkan_core.h>
 
 using namespace renderApi;
@@ -14,31 +15,9 @@ using namespace renderApi;
 // Sampler Implementation
 // ============================================================================
 
-Sampler::Sampler() : gpu_(nullptr), sampler_(VK_NULL_HANDLE) {}
-
-Sampler::~Sampler() { destroy(); }
-
-Sampler::Sampler(Sampler&& other) noexcept : gpu_(other.gpu_), sampler_(other.sampler_) { other.sampler_ = VK_NULL_HANDLE; }
-
-Sampler& Sampler::operator=(Sampler&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		gpu_			= other.gpu_;
-		sampler_		= other.sampler_;
-		other.sampler_	= VK_NULL_HANDLE;
-	}
-	return *this;
-}
-
-bool Sampler::create(device::GPU* gpu, const SamplerCreateInfo& info) {
-	destroy();
-
-	gpu_ = gpu;
-
-	if (!gpu_ || !gpu_->device) {
-		std::cerr << "GPU not initialized" << std::endl;
-		return false;
-	}
+Sampler::Sampler(device::GPU* gpu, const SamplerCreateInfo& info) : gpu_(gpu) {
+	if (!gpu_ || !gpu_->device)
+		throw std::runtime_error("Sampler: GPU not initialized");
 
 	VkFilter magFilter = (info.magFilter == FilterMode::LINEAR) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 	VkFilter minFilter = (info.minFilter == FilterMode::LINEAR) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -66,80 +45,67 @@ bool Sampler::create(device::GPU* gpu, const SamplerCreateInfo& info) {
 	samplerInfo.addressModeW			= convertAddressMode(info.addressModeW);
 	// Anisotropy is a feature of the device (enabled at its creation when the card has it), up
 	// to a limit of the card.
-	VkPhysicalDeviceFeatures   features{};
 	VkPhysicalDeviceProperties properties{};
-	vkGetPhysicalDeviceFeatures(gpu_->physicalDevice, &features);
 	vkGetPhysicalDeviceProperties(gpu_->physicalDevice, &properties);
-	const bool anisotropy				= info.enableAnisotropy && features.samplerAnisotropy;
+	const bool anisotropy				= info.enableAnisotropy && gpu_->features.samplerAnisotropy;
 	samplerInfo.anisotropyEnable		= anisotropy ? VK_TRUE : VK_FALSE;
 	samplerInfo.maxAnisotropy			= anisotropy ? std::min(info.maxAnisotropy, properties.limits.maxSamplerAnisotropy) : 1.0f;
-	samplerInfo.borderColor				= VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+	samplerInfo.borderColor				= info.borderColor;
 	samplerInfo.unnormalizedCoordinates = VK_FALSE;
-	samplerInfo.compareEnable			= VK_FALSE;
-	samplerInfo.compareOp				= VK_COMPARE_OP_ALWAYS;
-	samplerInfo.mipmapMode				= VK_SAMPLER_MIPMAP_MODE_LINEAR;
+	samplerInfo.compareEnable			= info.compareEnable ? VK_TRUE : VK_FALSE;
+	samplerInfo.compareOp				= info.compareOp;
+	samplerInfo.mipmapMode = info.mipmapMode == FilterMode::LINEAR ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 	samplerInfo.mipLodBias				= info.mipLodBias;
 	samplerInfo.minLod					= info.minLod;
 	samplerInfo.maxLod					= info.maxLod;
 
-	if (vkCreateSampler(gpu_->device, &samplerInfo, nullptr, &sampler_) != VK_SUCCESS) {
-		std::cerr << "Failed to create sampler" << std::endl;
-		return false;
-	}
-
-	return true;
+	if (vkCreateSampler(gpu_->device, &samplerInfo, nullptr, sampler_.replace(gpu_->device)) != VK_SUCCESS)
+		throw std::runtime_error("Sampler: failed to create the sampler");
 }
 
-void Sampler::destroy() {
-	if (!gpu_ || !gpu_->device) return;
-
-	if (sampler_ != VK_NULL_HANDLE) {
-		vkDestroySampler(gpu_->device, sampler_, nullptr);
-		sampler_ = VK_NULL_HANDLE;
+Sampler renderApi::createSampler(device::GPU* gpu, const SamplerCreateInfo& info) {
+	try {
+		return Sampler(gpu, info);
+	} catch (const std::exception& e) {
+		std::cerr << e.what() << std::endl;
+		return Sampler();
 	}
 }
+
+void Sampler::destroy() { sampler_.reset(); }
 
 // ============================================================================
 // Texture Implementation
 // ============================================================================
 
-Texture::Texture() {}
+Texture::Texture(device::GPU* gpu, const ImageCreateInfo& imageInfo, const SamplerCreateInfo& samplerInfo)
+	: image_(gpu, imageInfo), sampler_(gpu, samplerInfo) {}
 
-Texture::~Texture() { destroy(); }
+Texture renderApi::createTexture2D(
+		device::GPU* gpu, uint32_t width, uint32_t height, VkFormat format, const void* data, size_t dataSize, bool generateMipmaps) {
+	ImageCreateInfo imageInfo{};
+	imageInfo.width			  = width;
+	imageInfo.height		  = height;
+	imageInfo.format		  = format;
+	imageInfo.usage			  = ImageUsage::TEXTURE;
+	imageInfo.type			  = ImageType::IMAGE_2D;
+	imageInfo.mipLevels		  = generateMipmaps ? static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1 : 1;
 
-Texture::Texture(Texture&& other) noexcept : image_(std::move(other.image_)), sampler_(std::move(other.sampler_)) {}
+	SamplerCreateInfo samplerInfo{};
+	samplerInfo.enableAnisotropy = true;
+	samplerInfo.maxAnisotropy	 = 16.0f;
 
-Texture& Texture::operator=(Texture&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		image_	 = std::move(other.image_);
-		sampler_ = std::move(other.sampler_);
+	try {
+		Texture texture(gpu, imageInfo, samplerInfo);
+		if (data && !texture.uploadData(data, dataSize)) {
+			std::cerr << "Texture: failed to upload " << dataSize << " bytes" << std::endl;
+			return Texture();
+		}
+		return texture;
+	} catch (const std::exception& e) {
+		std::cerr << e.what() << std::endl;
+		return Texture();
 	}
-	return *this;
-}
-
-bool Texture::create(device::GPU* gpu, const ImageCreateInfo& imageInfo, const SamplerCreateInfo& samplerInfo) {
-	destroy();
-
-	if (!image_.create(gpu, imageInfo)) {
-		return false;
-	}
-
-	if (!sampler_.create(gpu, samplerInfo)) {
-		image_.destroy();
-		return false;
-	}
-
-	return true;
-}
-
-bool Texture::createFromFile(device::GPU* gpu, const char* filename, bool generateMipmaps) {
-	// TODO: Implement image loading from file (stb_image, etc.)
-	std::cerr << "Texture::createFromFile not yet implemented" << std::endl;
-	(void)gpu;
-	(void)filename;
-	(void)generateMipmaps;
-	return false;
 }
 
 void Texture::destroy() {
@@ -147,4 +113,4 @@ void Texture::destroy() {
 	image_.destroy();
 }
 
-bool Texture::uploadData(const void* data, size_t size) { return image_.uploadData(data, size); }
+bool Texture::uploadData(const void* data, size_t size) { return image_.uploadDataStaged(data, size); }

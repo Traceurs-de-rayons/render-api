@@ -7,23 +7,13 @@
 #include "query/queryPool.hpp"
 #include "descriptor/descriptorSetManager.hpp"
 
+#include <deque>
 #include <string>
-#include <vector>
 #include <vulkan/vulkan_core.h>
 
 #define INIT_RENDER_API renderApi::Api _renderApiInstance
 
 namespace renderApi {
-
-	struct InitResult {
-		bool						 success;
-		instance::InitInstanceResult instanceResult;
-		device::InitDeviceResult	 deviceResult;
-		instance::RenderInstance*	 instance;
-		device::GPU*				 gpu;
-
-		operator bool() const { return success; }
-	};
 
 	class Api {
 		private:
@@ -38,18 +28,13 @@ namespace renderApi {
 			Api& operator=(Api&&)	   = delete;
 	};
 
-	namespace {
-		inline std::vector<instance::RenderInstance>& getInstancesVector() {
-			static std::vector<instance::RenderInstance> instances_;
-			return instances_;
-		}
-	}
-
-	instance::InitInstanceResult 			initNewInstance(const instance::Config& config);
-	std::vector<instance::RenderInstance>&	getInstances();
-	instance::RenderInstance*				getInstance(int index);
-	instance::RenderInstance*				getInstance(std::string name);
-	void                                    toogleRender();
+	// A deque: adding an instance never moves the others, so the pointers handed out stay valid.
+	instance::InitInstanceResult		  initNewInstance(const instance::Config& config);
+	std::deque<instance::RenderInstance>& getInstances();
+	instance::RenderInstance*			  getInstance(int index); // nullptr when out of range
+	instance::RenderInstance*			  getInstance(const std::string& name);
+	// Pauses or resumes every task on every GPU.
+	void								  toggleRender();
 
 }
 

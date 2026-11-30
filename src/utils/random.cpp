@@ -1,8 +1,10 @@
+#include "utils.hpp"
+
 #include <cstddef>
 #include <random>
 #include <string>
 
-std::string generateRandomString(size_t length = 15) {
+std::string renderApi::generateRandomString(size_t length) {
 	const char						charset[] = "0123456789"
 												"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 												"abcdefghijklmnopqrstuvwxyz";

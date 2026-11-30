@@ -6,6 +6,8 @@
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
+#include "utils/vkHandle.hpp"
+
 namespace renderApi::device {
 	struct GPU;
 }
@@ -22,15 +24,16 @@ namespace renderApi::gpuTask {
 		device::GPU* gpu_ = nullptr;
 		std::string	 name_;
 
-		VkShaderModule	 shaderModule_	 = VK_NULL_HANDLE;
-		VkPipeline		 pipeline_		 = VK_NULL_HANDLE;
-		VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
+		// Declared in the order they are made, so they are destroyed in the reverse one.
+		vk::ShaderModule   shaderModule_;
+		vk::PipelineLayout pipelineLayout_;
+		vk::Pipeline	   pipeline_;
 
 		bool enabled_ = true;
 
-		uint32_t workgroupSizeX_ = 1;
-		uint32_t workgroupSizeY_ = 1;
-		uint32_t workgroupSizeZ_ = 1;
+		uint32_t groupCountX_ = 1; // workgroups dispatched (their size is in the shader)
+		uint32_t groupCountY_ = 1;
+		uint32_t groupCountZ_ = 1;
 
 		VkPipelineShaderStageCreateInfo shaderStage_{};
 		
@@ -39,15 +42,15 @@ namespace renderApi::gpuTask {
 		friend class GpuTask;
 
 	  public:
-		~ComputePipeline();
-
 		ComputePipeline(const ComputePipeline&)			   = delete;
 		ComputePipeline& operator=(const ComputePipeline&) = delete;
-		ComputePipeline(ComputePipeline&& other) noexcept;
-		ComputePipeline& operator=(ComputePipeline&& other) noexcept;
+		// Owned by their GpuTask and handed out by pointer: never moved.
+		ComputePipeline(ComputePipeline&&)			= delete;
+		ComputePipeline& operator=(ComputePipeline&&) = delete;
 
 		void setShader(const std::vector<uint32_t>& spvCode);
-		void setWorkgroupSize(uint32_t x, uint32_t y = 1, uint32_t z = 1);
+		// Number of workgroups dispatched on each axis (vkCmdDispatch), not their size.
+		void setGroupCount(uint32_t x, uint32_t y = 1, uint32_t z = 1);
 		void addPushConstantRange(VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size);
 
 		const std::string& getName() const { return name_; }
@@ -57,6 +60,7 @@ namespace renderApi::gpuTask {
 		void setEnabled(bool enabled) { enabled_ = enabled; }
 		bool isEnabled() const { return enabled_; }
 
+		// Releases what build() made; the shader and the settings stay for the next build().
 		void destroy();
 
 		bool build(VkDescriptorSetLayout descriptorSetLayout);

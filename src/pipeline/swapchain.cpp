@@ -1,33 +1,37 @@
 #include "device/renderDevice.hpp"
 #include "pipeline/graphicsPipeline.hpp"
 
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_vulkan.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <mutex>
 #include <vector>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_core.h>
 
 using namespace renderApi::gpuTask;
 
-bool GraphicsPipeline::createSwapchain() {
+bool GraphicsPipeline::createSwapchain(VkSwapchainKHR oldSwapchain) {
 	if (!gpu_ || !gpu_->device || surface_ == VK_NULL_HANDLE) {
 		std::cerr << "GraphicsPipeline: Cannot create swapchain without surface" << std::endl;
 		return false;
 	}
 
-	if (window_) {
-		int windowWidth = 0;
-		int windowHeight = 0;
-		SDL_Vulkan_GetDrawableSize(window_, &windowWidth, &windowHeight); // pixels, not screen points
-		if (windowWidth <= 0 || windowHeight <= 0) {
+	if (getDrawableSize_) {
+		VkExtent2D size = getDrawableSize_(); // pixels, not screen points
+		if (size.width == 0 || size.height == 0) {
 			std::cerr << "GraphicsPipeline: Window size invalid for swapchain" << std::endl;
 			return false;
 		}
-		windowExtent_ = {static_cast<uint32_t>(windowWidth), static_cast<uint32_t>(windowHeight)};
+		windowExtent_ = size;
+	}
+
+	// Frames are presented on the graphics queue (GPU::getPresentQueue).
+	if (gpu_->getGraphicsQueue() == VK_NULL_HANDLE ||
+		!device::queueSupportsPresentation(gpu_->physicalDevice, static_cast<uint32_t>(gpu_->queueFamilies.graphicsFamily), surface_)) {
+		std::cerr << "GraphicsPipeline: the graphics queue cannot present to this surface" << std::endl;
+		return false;
 	}
 
 	VkSurfaceCapabilitiesKHR capabilities;
@@ -43,26 +47,36 @@ bool GraphicsPipeline::createSwapchain() {
 	std::vector<VkPresentModeKHR> presentModes(presentModeCount);
 	vkGetPhysicalDeviceSurfacePresentModesKHR(gpu_->physicalDevice, surface_, &presentModeCount, presentModes.data());
 
-	VkSurfaceFormatKHR surfaceFormat   = formats[0];
-	VkFormat		   preferredFormat = !colorFormats_.empty() ? colorFormats_[0] : VK_FORMAT_B8G8R8A8_UNORM;
-
-	for (const auto& format : formats) {
-		if (format.format == preferredFormat && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-			surfaceFormat = format;
-			break;
-		}
+	if (formats.empty()) {
+		std::cerr << "GraphicsPipeline: the surface offers no format" << std::endl;
+		return false;
 	}
 
-	if (surfaceFormat.format != preferredFormat) {
+	// The format asked for, else B8G8R8A8_UNORM, else the first one offered.
+	const VkFormat	   preferredFormat = !colorFormats_.empty() ? colorFormats_[0] : VK_FORMAT_B8G8R8A8_UNORM;
+	VkSurfaceFormatKHR surfaceFormat   = formats[0];
+	bool			   found		   = false;
+	for (VkFormat wanted : {preferredFormat, VK_FORMAT_B8G8R8A8_UNORM}) {
 		for (const auto& format : formats) {
-			if (format.format == VK_FORMAT_B8G8R8A8_UNORM && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+			if (format.format == wanted && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
 				surfaceFormat = format;
-				if (!colorFormats_.empty()) {
-					colorFormats_[0] = VK_FORMAT_B8G8R8A8_UNORM;
-				}
+				found		  = true;
 				break;
 			}
 		}
+		if (found)
+			break;
+	}
+
+	// The render pass draws in the swapchain format: it is made with it, and must keep it.
+	if (colorFormats_.empty())
+		colorFormats_.push_back(surfaceFormat.format);
+	if (colorFormats_[0] != surfaceFormat.format) {
+		if (renderPass_ != VK_NULL_HANDLE) {
+			std::cerr << "GraphicsPipeline: the surface format changed, the pipeline must be built again" << std::endl;
+			return false;
+		}
+		colorFormats_[0] = surfaceFormat.format;
 	}
 
 	VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -73,31 +87,12 @@ bool GraphicsPipeline::createSwapchain() {
 		}
 	}
 
-	const char* modeName = "UNKNOWN";
-	switch (presentMode) {
-	case VK_PRESENT_MODE_IMMEDIATE_KHR:
-		modeName = "IMMEDIATE (No VSync)";
-		break;
-	case VK_PRESENT_MODE_MAILBOX_KHR:
-		modeName = "MAILBOX (Triple buffering)";
-		break;
-	case VK_PRESENT_MODE_FIFO_KHR:
-		modeName = "FIFO (VSync)";
-		break;
-	case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
-		modeName = "FIFO_RELAXED";
-		break;
-	default:
-		break;
-	}
-	std::cout << "GraphicsPipeline: Using present mode: " << modeName << std::endl;
-
 	VkExtent2D extent;
 	if (capabilities.currentExtent.width != UINT32_MAX) {
 		extent = capabilities.currentExtent;
 	} else {
 		// Wayland: the surface takes the size of the swapchain, so it is made the size of the window.
-		if (window_) {
+		if (getDrawableSize_) {
 			width_	= windowExtent_.width;
 			height_ = windowExtent_.height;
 		}
@@ -127,8 +122,6 @@ bool GraphicsPipeline::createSwapchain() {
 		}
 	}
 
-	std::cout << "GraphicsPipeline: Creating swapchain with " << imageCount << " images" << std::endl;
-
 	VkSwapchainCreateInfoKHR swapchainInfo{};
 	swapchainInfo.sType			   = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
 	swapchainInfo.surface		   = surface_;
@@ -143,9 +136,9 @@ bool GraphicsPipeline::createSwapchain() {
 	swapchainInfo.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	swapchainInfo.presentMode	   = presentMode;
 	swapchainInfo.clipped		   = VK_TRUE;
-	swapchainInfo.oldSwapchain	   = VK_NULL_HANDLE;
+	swapchainInfo.oldSwapchain	   = oldSwapchain;
 
-	if (vkCreateSwapchainKHR(gpu_->device, &swapchainInfo, nullptr, &swapchain_) != VK_SUCCESS) {
+	if (vkCreateSwapchainKHR(gpu_->device, &swapchainInfo, nullptr, swapchain_.replace(gpu_->device)) != VK_SUCCESS) {
 		std::cerr << "GraphicsPipeline: Failed to create swapchain" << std::endl;
 		return false;
 	}
@@ -154,6 +147,7 @@ bool GraphicsPipeline::createSwapchain() {
 	swapchainImages_.resize(imageCount);
 	vkGetSwapchainImagesKHR(gpu_->device, swapchain_, &imageCount, swapchainImages_.data());
 
+	swapchainImageViews_.clear();
 	swapchainImageViews_.resize(swapchainImages_.size());
 	for (size_t i = 0; i < swapchainImages_.size(); i++) {
 		VkImageViewCreateInfo viewInfo{};
@@ -167,7 +161,7 @@ bool GraphicsPipeline::createSwapchain() {
 		viewInfo.subresourceRange.baseArrayLayer = 0;
 		viewInfo.subresourceRange.layerCount	 = 1;
 
-		if (vkCreateImageView(gpu_->device, &viewInfo, nullptr, &swapchainImageViews_[i]) != VK_SUCCESS) {
+		if (vkCreateImageView(gpu_->device, &viewInfo, nullptr, swapchainImageViews_[i].replace(gpu_->device)) != VK_SUCCESS) {
 			std::cerr << "GraphicsPipeline: Failed to create swapchain image view" << std::endl;
 			return false;
 		}
@@ -192,14 +186,14 @@ bool GraphicsPipeline::createSwapchain() {
 		inFlightFences_.resize(maxFramesInFlight_);
 
 		for (size_t i = 0; i < maxFramesInFlight_; i++) {
-			if (vkCreateSemaphore(gpu_->device, &semaphoreInfo, nullptr, &imageAvailableSemaphores_[i]) != VK_SUCCESS) {
+			if (vkCreateSemaphore(gpu_->device, &semaphoreInfo, nullptr, imageAvailableSemaphores_[i].replace(gpu_->device)) != VK_SUCCESS) {
 				std::cerr << "GraphicsPipeline: Failed to create acquire semaphore for frame " << i << std::endl;
 				return false;
 			}
 		}
 
 		for (size_t i = 0; i < maxFramesInFlight_; i++) {
-			if (vkCreateFence(gpu_->device, &fenceInfo, nullptr, &inFlightFences_[i]) != VK_SUCCESS) {
+			if (vkCreateFence(gpu_->device, &fenceInfo, nullptr, inFlightFences_[i].replace(gpu_->device)) != VK_SUCCESS) {
 				std::cerr << "GraphicsPipeline: Failed to create fence for frame " << i << std::endl;
 				return false;
 			}
@@ -207,22 +201,16 @@ bool GraphicsPipeline::createSwapchain() {
 	}
 
 	if (renderFinishedSemaphores_.size() != swapchainImages_.size()) {
-		for (auto& semaphore : renderFinishedSemaphores_) {
-			if (semaphore != VK_NULL_HANDLE) {
-				vkDestroySemaphore(gpu_->device, semaphore, nullptr);
-			}
-		}
 		renderFinishedSemaphores_.clear();
 		renderFinishedSemaphores_.resize(swapchainImages_.size());
 
 		for (size_t i = 0; i < swapchainImages_.size(); i++) {
-			if (vkCreateSemaphore(gpu_->device, &semaphoreInfo, nullptr, &renderFinishedSemaphores_[i]) != VK_SUCCESS) {
+			if (vkCreateSemaphore(gpu_->device, &semaphoreInfo, nullptr, renderFinishedSemaphores_[i].replace(gpu_->device)) != VK_SUCCESS) {
 				std::cerr << "GraphicsPipeline: Failed to create render finished semaphore for image " << i << std::endl;
 				return false;
 			}
 		}
 
-		std::cout << "GraphicsPipeline: Created " << swapchainImages_.size() << " render finished semaphores (per image)" << std::endl;
 	}
 
 	return true;
@@ -233,15 +221,21 @@ bool GraphicsPipeline::recreateSwapchain() {
 		return false;
 	}
 
-	vkDeviceWaitIdle(gpu_->device);
+	gpu_->waitIdle();
+	// The old swapchain is handed to the new one, then destroyed once it is made.
+	vk::Swapchain old = std::move(swapchain_);
 	destroySwapchain();
-	if (!createSwapchain()) {
+	if (!createSwapchain(old)) {
 		return false;
 	}
+	old.reset();
 
 	setViewport(width_, height_);
+	// Without a dynamic viewport the old size is baked in the pipeline: it is made again.
+	if (!dynamicViewport_ && pipeline_ != VK_NULL_HANDLE && !createPipelineObject())
+		return false;
 
-	if (outputTarget_ == OutputTarget::SDL_SURFACE && renderPass_ != VK_NULL_HANDLE) {
+	if (outputTarget_ == OutputTarget::SURFACE && renderPass_ != VK_NULL_HANDLE) {
 		destroyDepthResources();
 		if (!createDepthResources()) {
 			return false;
@@ -257,123 +251,46 @@ bool GraphicsPipeline::recreateSwapchain() {
 // Wayland never reports a resized window as out of date: the compositor stretches the old images,
 // and the picture no longer lines up with the mouse. The window size is checked before each frame.
 bool GraphicsPipeline::followWindowSize() {
-	if (!window_ || swapchain_ == VK_NULL_HANDLE)
+	if (!getDrawableSize_ || swapchain_ == VK_NULL_HANDLE)
 		return true;
 
-	int width  = 0;
-	int height = 0;
-	SDL_Vulkan_GetDrawableSize(window_, &width, &height);
-	if (width <= 0 || height <= 0)
+	VkExtent2D size = getDrawableSize_();
+	if (size.width == 0 || size.height == 0)
 		return false;
-	if (static_cast<uint32_t>(width) == windowExtent_.width && static_cast<uint32_t>(height) == windowExtent_.height)
+	if (size.width == windowExtent_.width && size.height == windowExtent_.height)
 		return true;
 	return recreateSwapchain();
 }
 
+// Framebuffers and views first: they use the swapchain images.
 void GraphicsPipeline::destroySwapchain() {
-	if (!gpu_ || !gpu_->device) return;
-
-	for (auto& fb : swapchainFramebuffers_) {
-		if (fb != VK_NULL_HANDLE) {
-			vkDestroyFramebuffer(gpu_->device, fb, nullptr);
-		}
-	}
 	swapchainFramebuffers_.clear();
-
-	for (auto& iv : swapchainImageViews_) {
-		if (iv != VK_NULL_HANDLE) {
-			vkDestroyImageView(gpu_->device, iv, nullptr);
-		}
-	}
 	swapchainImageViews_.clear();
 	swapchainImages_.clear();
-
-	if (swapchain_ != VK_NULL_HANDLE) {
-		vkDestroySwapchainKHR(gpu_->device, swapchain_, nullptr);
-		swapchain_ = VK_NULL_HANDLE;
-	}
+	swapchain_.reset();
 }
 
+// The depth image of the swapchain framebuffers, at the swapchain size.
 bool GraphicsPipeline::createDepthResources() {
-	if (!gpu_ || !gpu_->device) {
+	if (!gpu_ || !gpu_->device)
+		return false;
+
+	ImageCreateInfo info{};
+	info.width	 = width_;
+	info.height	 = height_;
+	info.format	 = depthFormat_;
+	info.samples = multisampling_.rasterizationSamples;
+	info.usage	 = ImageUsage::DEPTH_STENCIL;
+	try {
+		depthImage_ = Image(gpu_, info);
+	} catch (const std::exception& e) {
+		std::cerr << "GraphicsPipeline: depth image: " << e.what() << std::endl;
 		return false;
 	}
-
-	VkImageCreateInfo depthImageInfo{};
-	depthImageInfo.sType		 = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	depthImageInfo.imageType	 = VK_IMAGE_TYPE_2D;
-	depthImageInfo.extent.width	 = width_;
-	depthImageInfo.extent.height = height_;
-	depthImageInfo.extent.depth	 = 1;
-	depthImageInfo.mipLevels	 = 1;
-	depthImageInfo.arrayLayers	 = 1;
-	depthImageInfo.format		 = depthFormat_;
-	depthImageInfo.tiling		 = VK_IMAGE_TILING_OPTIMAL;
-	depthImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	depthImageInfo.usage		 = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-	depthImageInfo.samples		 = multisampling_.rasterizationSamples;
-	depthImageInfo.sharingMode	 = VK_SHARING_MODE_EXCLUSIVE;
-
-	if (vkCreateImage(gpu_->device, &depthImageInfo, nullptr, &depthImage_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create depth image" << std::endl;
-		return false;
-	}
-
-	VkMemoryRequirements depthMemRequirements;
-	vkGetImageMemoryRequirements(gpu_->device, depthImage_, &depthMemRequirements);
-
-	VkMemoryAllocateInfo depthAllocInfo{};
-	depthAllocInfo.sType		  = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	depthAllocInfo.allocationSize = depthMemRequirements.size;
-	depthAllocInfo.memoryTypeIndex =
-			device::findMemoryType(gpu_->physicalDevice, depthMemRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-	if (vkAllocateMemory(gpu_->device, &depthAllocInfo, nullptr, &depthImageMemory_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to allocate depth image memory" << std::endl;
-		return false;
-	}
-
-	vkBindImageMemory(gpu_->device, depthImage_, depthImageMemory_, 0);
-
-	VkImageViewCreateInfo depthViewInfo{};
-	depthViewInfo.sType				 = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	depthViewInfo.image				 = depthImage_;
-	depthViewInfo.viewType			 = VK_IMAGE_VIEW_TYPE_2D;
-	depthViewInfo.format			 = depthFormat_;
-	depthViewInfo.subresourceRange.aspectMask	 = VK_IMAGE_ASPECT_DEPTH_BIT;
-	depthViewInfo.subresourceRange.baseMipLevel	 = 0;
-	depthViewInfo.subresourceRange.levelCount	 = 1;
-	depthViewInfo.subresourceRange.baseArrayLayer = 0;
-	depthViewInfo.subresourceRange.layerCount	 = 1;
-
-	if (vkCreateImageView(gpu_->device, &depthViewInfo, nullptr, &depthImageView_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create depth image view" << std::endl;
-		return false;
-	}
-
 	return true;
 }
 
-void GraphicsPipeline::destroyDepthResources() {
-	if (!gpu_ || !gpu_->device) {
-		return;
-	}
-
-	if (depthImageView_ != VK_NULL_HANDLE) {
-		vkDestroyImageView(gpu_->device, depthImageView_, nullptr);
-		depthImageView_ = VK_NULL_HANDLE;
-	}
-
-	if (depthImage_ != VK_NULL_HANDLE) {
-		vkDestroyImage(gpu_->device, depthImage_, nullptr);
-		depthImage_ = VK_NULL_HANDLE;
-	}
-
-	if (depthImageMemory_ != VK_NULL_HANDLE) {
-		vkFreeMemory(gpu_->device, depthImageMemory_, nullptr);
-		depthImageMemory_ = VK_NULL_HANDLE;
-	}
-}
+void GraphicsPipeline::destroyDepthResources() { depthImage_.destroy(); }
 
 bool GraphicsPipeline::createSwapchainFramebuffers() {
 	if (!gpu_ || !gpu_->device) {
@@ -382,21 +299,15 @@ bool GraphicsPipeline::createSwapchainFramebuffers() {
 	if (renderPass_ == VK_NULL_HANDLE) {
 		return true;
 	}
-	if (swapchainImageViews_.empty() || depthImageView_ == VK_NULL_HANDLE) {
+	if (swapchainImageViews_.empty() || !depthImage_.isValid()) {
 		std::cerr << "GraphicsPipeline: Cannot create swapchain framebuffers" << std::endl;
 		return false;
 	}
 
-	for (auto& fb : swapchainFramebuffers_) {
-		if (fb != VK_NULL_HANDLE) {
-			vkDestroyFramebuffer(gpu_->device, fb, nullptr);
-		}
-	}
 	swapchainFramebuffers_.clear();
-
 	swapchainFramebuffers_.resize(swapchainImageViews_.size());
 	for (size_t i = 0; i < swapchainImageViews_.size(); i++) {
-		std::vector<VkImageView> attachments = {swapchainImageViews_[i], depthImageView_};
+		std::vector<VkImageView> attachments = {swapchainImageViews_[i].get(), depthImage_.getView()};
 
 		VkFramebufferCreateInfo fbInfo{};
 		fbInfo.sType			 = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -407,7 +318,7 @@ bool GraphicsPipeline::createSwapchainFramebuffers() {
 		fbInfo.height		 = height_;
 		fbInfo.layers		 = 1;
 
-		if (vkCreateFramebuffer(gpu_->device, &fbInfo, nullptr, &swapchainFramebuffers_[i]) != VK_SUCCESS) {
+		if (vkCreateFramebuffer(gpu_->device, &fbInfo, nullptr, swapchainFramebuffers_[i].replace(gpu_->device)) != VK_SUCCESS) {
 			std::cerr << "GraphicsPipeline: Failed to create swapchain framebuffer" << std::endl;
 			return false;
 		}

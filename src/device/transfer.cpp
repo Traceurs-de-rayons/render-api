@@ -43,12 +43,29 @@ uint32_t GPU::findMemoryTypeIndex(uint32_t typeBits, VkMemoryPropertyFlags prope
 }
 
 VkQueue GPU::submitQueue() const {
-	// Same family as the command pools (graphics, else compute).
 	if (!graphicsQueues.empty())
 		return graphicsQueues[0];
 	if (!computeQueues.empty())
 		return computeQueues[0];
 	return VK_NULL_HANDLE;
+}
+
+int GPU::submitFamily() const {
+	if (!graphicsQueues.empty())
+		return queueFamilies.graphicsFamily;
+	if (!computeQueues.empty())
+		return queueFamilies.computeFamily;
+	return -1;
+}
+
+// Compute tasks run on the queue of the copies (graphics, else compute): the buffers and images are
+// EXCLUSIVE to one family, which would otherwise have to hand them over between the queues.
+VkQueue GPU::taskQueue(bool graphics) const { return graphics ? getGraphicsQueue() : submitQueue(); }
+
+int GPU::taskFamily(bool graphics) const {
+	if (graphics)
+		return graphicsQueues.empty() ? -1 : queueFamilies.graphicsFamily;
+	return submitFamily();
 }
 
 bool GPU::createTransfer() {
@@ -60,7 +77,9 @@ bool GPU::createTransfer() {
 	VkCommandPoolCreateInfo poolInfo{};
 	poolInfo.sType			  = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	poolInfo.flags			  = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-	poolInfo.queueFamilyIndex = queueFamilies.graphicsFamily >= 0 ? queueFamilies.graphicsFamily : queueFamilies.computeFamily;
+	if (submitFamily() < 0)
+		return false;
+	poolInfo.queueFamilyIndex = static_cast<uint32_t>(submitFamily());
 
 	VkCommandBufferAllocateInfo cmdInfo{};
 	cmdInfo.sType			   = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -76,13 +95,13 @@ bool GPU::createTransfer() {
 	bufferInfo.usage	   = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-	bool ok = vkCreateCommandPool(device, &poolInfo, nullptr, &transfer.pool) == VK_SUCCESS;
+	bool ok = vkCreateCommandPool(device, &poolInfo, nullptr, transfer.pool.replace(device)) == VK_SUCCESS;
 	if (ok) {
 		cmdInfo.commandPool = transfer.pool;
 		ok					= vkAllocateCommandBuffers(device, &cmdInfo, &transfer.cmd) == VK_SUCCESS;
 	}
-	ok = ok && vkCreateFence(device, &fenceInfo, nullptr, &transfer.fence) == VK_SUCCESS;
-	ok = ok && vkCreateBuffer(device, &bufferInfo, nullptr, &transfer.staging) == VK_SUCCESS;
+	ok = ok && vkCreateFence(device, &fenceInfo, nullptr, transfer.fence.replace(device)) == VK_SUCCESS;
+	ok = ok && vkCreateBuffer(device, &bufferInfo, nullptr, transfer.staging.replace(device)) == VK_SUCCESS;
 
 	if (ok) {
 		VkMemoryRequirements requirements;
@@ -91,7 +110,7 @@ bool GPU::createTransfer() {
 		allocInfo.sType			  = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 		allocInfo.allocationSize  = requirements.size;
 		allocInfo.memoryTypeIndex = findMemoryTypeIndex(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-		ok = allocInfo.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(device, &allocInfo, nullptr, &transfer.memory) == VK_SUCCESS &&
+		ok = allocInfo.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(device, &allocInfo, nullptr, transfer.memory.replace(device)) == VK_SUCCESS &&
 			 vkBindBufferMemory(device, transfer.staging, transfer.memory, 0) == VK_SUCCESS &&
 			 vkMapMemory(device, transfer.memory, 0, VK_WHOLE_SIZE, 0, &transfer.mapped) == VK_SUCCESS;
 	}
@@ -104,17 +123,12 @@ bool GPU::createTransfer() {
 }
 
 void GPU::destroyTransfer() {
-	if (!device)
-		return;
-	if (transfer.memory)
-		vkFreeMemory(device, transfer.memory, nullptr); // unmaps it
-	if (transfer.staging)
-		vkDestroyBuffer(device, transfer.staging, nullptr);
-	if (transfer.fence)
-		vkDestroyFence(device, transfer.fence, nullptr);
-	if (transfer.pool)
-		vkDestroyCommandPool(device, transfer.pool, nullptr); // frees the command buffer
-	transfer = Transfer{};
+	transfer.staging.reset();
+	transfer.memory.reset(); // unmaps it
+	transfer.fence.reset();
+	transfer.pool.reset(); // frees the command buffer
+	transfer.cmd	= VK_NULL_HANDLE;
+	transfer.mapped = nullptr;
 }
 
 bool GPU::runTransfer(const std::function<void(VkCommandBuffer)>& record) {
@@ -146,8 +160,8 @@ bool GPU::runTransfer(const std::function<void(VkCommandBuffer)>& record) {
 	if (result != VK_SUCCESS)
 		return false;
 	// Only this copy is waited for, not everything else on the queue.
-	result = vkWaitForFences(device, 1, &transfer.fence, VK_TRUE, UINT64_MAX);
-	vkResetFences(device, 1, &transfer.fence);
+	result = vkWaitForFences(device, 1, transfer.fence.ptr(), VK_TRUE, UINT64_MAX);
+	vkResetFences(device, 1, transfer.fence.ptr());
 	return result == VK_SUCCESS;
 }
 

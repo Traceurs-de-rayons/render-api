@@ -5,7 +5,6 @@
 #include "graphicsPipeline.hpp"
 #include "utils/extMeshShaderCompat.hpp"
 
-#include <SDL2/SDL_vulkan.h>
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -74,10 +73,7 @@ void GraphicsPipeline::setColorBlendAttachment(bool blendEnable, VkColorComponen
 	colorBlendAttachment_.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 	colorBlendAttachment_.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 	colorBlendAttachment_.alphaBlendOp		  = VK_BLEND_OP_ADD;
-	colorBlendAttachment_.colorWriteMask	  = colorWriteMask;
-
-	colorBlending_.attachmentCount = 1;
-	colorBlending_.pAttachments	   = &colorBlendAttachment_;
+	colorBlendAttachment_.colorWriteMask	  = colorWriteMask; // used for every color attachment by build()
 }
 
 void GraphicsPipeline::setColorFormat(VkFormat format) {
@@ -111,15 +107,9 @@ void GraphicsPipeline::setColorAttachmentFormat(uint32_t index, VkFormat format)
 
 void GraphicsPipeline::setOutputTarget(OutputTarget target) { outputTarget_ = target; }
 
-void GraphicsPipeline::setSDLWindow(SDL_Window* window) {
-	window_ = window;
-	if (window_ && gpu_->device) {
-		if (!SDL_Vulkan_CreateSurface(window_, gpu_->instance, &surface_)) {
-			// Nothing can be shown without a surface: stop here rather than crash in the swapchain.
-			surface_ = VK_NULL_HANDLE;
-			throw std::runtime_error(std::string("GraphicsPipeline: Failed to create Vulkan surface from SDL window: ") + SDL_GetError());
-		}
-	}
+void GraphicsPipeline::setSurface(VkSurfaceKHR surface, std::function<VkExtent2D()> getDrawableSize) {
+	surface_		 = vk::Surface(gpu_->instance, surface);
+	getDrawableSize_ = std::move(getDrawableSize);
 }
 
 void GraphicsPipeline::setPresentMode(VkPresentModeKHR mode) { preferredPresentMode_ = mode; }
@@ -142,32 +132,35 @@ VkImage GraphicsPipeline::getSwapchainImage(uint32_t index) const {
 	return VK_NULL_HANDLE;
 }
 
+// Submitted to the graphics queue like the frames: it copies what the frames submitted before it
+// rendered, and the frames after it wait for the copy (the barriers below).
 std::optional<Buffer> GraphicsPipeline::getOutputImageToBuffer() {
 	if (!gpu_ || !gpu_->device) {
 		std::cerr << "Cannot get output image: pipeline not initialized" << std::endl;
 		return std::nullopt;
 	}
 
-	std::lock_guard<std::mutex> lock(imageMutex_);
-
-	VkDeviceSize imageSize = width_ * height_ * 4;
-	Buffer		 outputBuffer;
-	if (!outputBuffer.create(gpu_, imageSize, BufferType::STAGING, BufferUsage::STREAM)) {
-		std::cerr << "Failed to create output buffer" << std::endl;
-		return std::nullopt;
-	}
-
-	VkCommandBuffer cmdBuffer = gpu_->beginOneTimeCommands();
-
-	VkImage outputImage = !colorImages_.empty() ? colorImages_[0] : VK_NULL_HANDLE;
+	const VkImage outputImage = getColorImage(0);
 	if (outputImage == VK_NULL_HANDLE) {
 		std::cerr << "GraphicsPipeline: No color image to copy from" << std::endl;
 		return std::nullopt;
 	}
+	const uint32_t pixelSize = formatBytesPerPixel(getColorFormat(0));
+	if (pixelSize == 0) {
+		std::cerr << "GraphicsPipeline: getOutputImageToBuffer does not know the size of the color format" << std::endl;
+		return std::nullopt;
+	}
+
+	const VkDeviceSize imageSize	= static_cast<VkDeviceSize>(width_) * height_ * pixelSize;
+	Buffer			   outputBuffer = createStagingBuffer(gpu_, imageSize);
+	if (!outputBuffer.isValid())
+		return std::nullopt;
+
+	device::OneTimeCommands cmdBuffer(*gpu_);
 
 	VkImageMemoryBarrier barrier{};
 	barrier.sType							= VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	barrier.oldLayout						= VK_IMAGE_LAYOUT_GENERAL;
+	barrier.oldLayout						= VK_IMAGE_LAYOUT_GENERAL; // the final layout of the render pass
 	barrier.newLayout						= VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	barrier.srcQueueFamilyIndex				= VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex				= VK_QUEUE_FAMILY_IGNORED;
@@ -180,12 +173,9 @@ std::optional<Buffer> GraphicsPipeline::getOutputImageToBuffer() {
 	barrier.srcAccessMask					= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	barrier.dstAccessMask					= VK_ACCESS_TRANSFER_READ_BIT;
 
-	vkCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+	vkCmdPipelineBarrier(cmdBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 
 	VkBufferImageCopy region{};
-	region.bufferOffset					   = 0;
-	region.bufferRowLength				   = 0;
-	region.bufferImageHeight			   = 0;
 	region.imageSubresource.aspectMask	   = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.mipLevel	   = 0;
 	region.imageSubresource.baseArrayLayer = 0;
@@ -198,12 +188,13 @@ std::optional<Buffer> GraphicsPipeline::getOutputImageToBuffer() {
 	barrier.oldLayout	  = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	barrier.newLayout	  = VK_IMAGE_LAYOUT_GENERAL;
 	barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-	barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
 	vkCmdPipelineBarrier(
 			cmdBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 
-	gpu_->endOneTimeCommands(cmdBuffer);
+	if (!cmdBuffer.submit())
+		return std::nullopt;
 
-	return std::move(outputBuffer);
+	return outputBuffer;
 }

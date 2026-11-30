@@ -4,8 +4,8 @@
 #include "device/renderDevice.hpp"
 #include "graphicsPipeline.hpp"
 #include "utils/extMeshShaderCompat.hpp"
+#include "utils/shaderModule.hpp"
 
-#include <SDL2/SDL_vulkan.h>
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -82,208 +82,45 @@ GraphicsPipeline::GraphicsPipeline(device::GPU* gpu, const std::string& name) : 
 	colorBlending_.blendConstants[3] = 0.0f;
 }
 
-GraphicsPipeline::~GraphicsPipeline() { destroy(); }
-
-GraphicsPipeline::GraphicsPipeline(GraphicsPipeline&& other) noexcept
-	: gpu_(other.gpu_), name_(std::move(other.name_)), vertexShader_(other.vertexShader_), fragmentShader_(other.fragmentShader_),
-	  pipeline_(other.pipeline_), pipelineLayout_(other.pipelineLayout_), renderPass_(other.renderPass_), framebuffer_(other.framebuffer_),
-	  vertexInputInfo_(other.vertexInputInfo_), inputAssemblyInfo_(other.inputAssemblyInfo_), viewportInfo_(other.viewportInfo_),
-	  rasterizer_(other.rasterizer_), multisampling_(other.multisampling_), depthStencil_(other.depthStencil_), colorBlending_(other.colorBlending_),
-	  shaderStages_(std::move(other.shaderStages_)), viewport_(other.viewport_), scissor_(other.scissor_), depthFormat_(other.depthFormat_),
-	  depthImage_(other.depthImage_), depthImageView_(other.depthImageView_), depthImageMemory_(other.depthImageMemory_), width_(other.width_),
-	  height_(other.height_), colorFormats_(std::move(other.colorFormats_)), colorImages_(std::move(other.colorImages_)),
-	  colorImageViews_(std::move(other.colorImageViews_)), colorImageMemories_(std::move(other.colorImageMemories_)),
-	  colorAttachmentCount_(other.colorAttachmentCount_), outputTarget_(other.outputTarget_), window_(other.window_), surface_(other.surface_),
-	  swapchain_(other.swapchain_), swapchainImages_(std::move(other.swapchainImages_)), swapchainImageViews_(std::move(other.swapchainImageViews_)),
-	  swapchainFramebuffers_(std::move(other.swapchainFramebuffers_)), imageAvailableSemaphores_(std::move(other.imageAvailableSemaphores_)),
-	  renderFinishedSemaphores_(std::move(other.renderFinishedSemaphores_)), inFlightFences_(std::move(other.inFlightFences_)),
-	  currentFrame_(other.currentFrame_), maxFramesInFlight_(other.maxFramesInFlight_), renderFence_(other.renderFence_),
-	  vertexAttributes_(std::move(other.vertexAttributes_)), vertexBindings_(std::move(other.vertexBindings_)),
-	  pushConstantRanges_(std::move(other.pushConstantRanges_)) {
-	other.vertexShader_		= VK_NULL_HANDLE;
-	other.fragmentShader_	= VK_NULL_HANDLE;
-	other.pipeline_			= VK_NULL_HANDLE;
-	other.pipelineLayout_	= VK_NULL_HANDLE;
-	other.renderPass_		= VK_NULL_HANDLE;
-	other.framebuffer_		= VK_NULL_HANDLE;
-	other.depthImage_		= VK_NULL_HANDLE;
-	other.depthImageView_	= VK_NULL_HANDLE;
-	other.depthImageMemory_ = VK_NULL_HANDLE;
-}
-
-GraphicsPipeline& GraphicsPipeline::operator=(GraphicsPipeline&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		gpu_					  = other.gpu_;
-		name_					  = std::move(other.name_);
-		vertexShader_			  = other.vertexShader_;
-		fragmentShader_			  = other.fragmentShader_;
-		pipeline_				  = other.pipeline_;
-		pipelineLayout_			  = other.pipelineLayout_;
-		renderPass_				  = other.renderPass_;
-		framebuffer_			  = other.framebuffer_;
-		vertexInputInfo_		  = other.vertexInputInfo_;
-		inputAssemblyInfo_		  = other.inputAssemblyInfo_;
-		viewportInfo_			  = other.viewportInfo_;
-		rasterizer_				  = other.rasterizer_;
-		multisampling_			  = other.multisampling_;
-		depthStencil_			  = other.depthStencil_;
-		colorBlending_			  = other.colorBlending_;
-		shaderStages_			  = std::move(other.shaderStages_);
-		viewport_				  = other.viewport_;
-		scissor_				  = other.scissor_;
-		depthFormat_			  = other.depthFormat_;
-		depthImage_				  = other.depthImage_;
-		depthImageView_			  = other.depthImageView_;
-		depthImageMemory_		  = other.depthImageMemory_;
-		width_					  = other.width_;
-		height_					  = other.height_;
-		colorFormats_			  = std::move(other.colorFormats_);
-		colorImages_			  = std::move(other.colorImages_);
-		colorImageViews_		  = std::move(other.colorImageViews_);
-		colorImageMemories_		  = std::move(other.colorImageMemories_);
-		colorAttachmentCount_	  = other.colorAttachmentCount_;
-		outputTarget_			  = other.outputTarget_;
-		window_					  = other.window_;
-		surface_				  = other.surface_;
-		swapchain_				  = other.swapchain_;
-		swapchainImages_		  = std::move(other.swapchainImages_);
-		swapchainImageViews_	  = std::move(other.swapchainImageViews_);
-		swapchainFramebuffers_	  = std::move(other.swapchainFramebuffers_);
-		imageAvailableSemaphores_ = std::move(other.imageAvailableSemaphores_);
-		renderFinishedSemaphores_ = std::move(other.renderFinishedSemaphores_);
-		inFlightFences_			  = std::move(other.inFlightFences_);
-		currentFrame_			  = other.currentFrame_;
-		maxFramesInFlight_		  = other.maxFramesInFlight_;
-		renderFence_			  = other.renderFence_;
-		vertexAttributes_		  = std::move(other.vertexAttributes_);
-		vertexBindings_			  = std::move(other.vertexBindings_);
-		pushConstantRanges_		  = std::move(other.pushConstantRanges_);
-
-		other.vertexShader_		= VK_NULL_HANDLE;
-		other.fragmentShader_	= VK_NULL_HANDLE;
-		other.pipeline_			= VK_NULL_HANDLE;
-		other.pipelineLayout_	= VK_NULL_HANDLE;
-		other.renderPass_		= VK_NULL_HANDLE;
-		other.framebuffer_		= VK_NULL_HANDLE;
-		other.depthImage_		= VK_NULL_HANDLE;
-		other.depthImageView_	= VK_NULL_HANDLE;
-		other.depthImageMemory_ = VK_NULL_HANDLE;
-		other.surface_			= VK_NULL_HANDLE;
-		other.swapchain_		= VK_NULL_HANDLE;
-		other.renderFence_		= VK_NULL_HANDLE;
-	}
-	return *this;
-}
-
-void GraphicsPipeline::setVertexShader(const std::vector<uint32_t>& spvCode) {
-	if (!gpu_) {
+// A shader set again replaces the one before: the stages are made from the modules by build().
+static void setShader(renderApi::device::GPU* gpu, const std::vector<uint32_t>& spvCode, renderApi::vk::ShaderModule& module, const char* kind) {
+	if (!gpu || !gpu->device) {
 		std::cerr << "GraphicsPipeline: GPU not initialized" << std::endl;
 		return;
 	}
-
-	VkShaderModuleCreateInfo createInfo{};
-	createInfo.sType	= VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	createInfo.codeSize = spvCode.size() * sizeof(uint32_t);
-	createInfo.pCode	= spvCode.data();
-
-	if (vkCreateShaderModule(gpu_->device, &createInfo, nullptr, &vertexShader_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create vertex shader module" << std::endl;
-		return;
-	}
-
-	VkPipelineShaderStageCreateInfo stageInfo{};
-	stageInfo.sType	 = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	stageInfo.stage	 = VK_SHADER_STAGE_VERTEX_BIT;
-	stageInfo.module = vertexShader_;
-	stageInfo.pName	 = "main";
-
-	shaderStages_.push_back(stageInfo);
+	if (!renderApi::createShaderModule(gpu->device, spvCode, module))
+		std::cerr << "GraphicsPipeline: Failed to create " << kind << " shader module" << std::endl;
 }
 
-void GraphicsPipeline::setFragmentShader(const std::vector<uint32_t>& spvCode) {
-	if (!gpu_) {
-		std::cerr << "GraphicsPipeline: GPU not initialized" << std::endl;
-		return;
-	}
+void GraphicsPipeline::setVertexShader(const std::vector<uint32_t>& spvCode) { setShader(gpu_, spvCode, vertexShader_, "vertex"); }
 
-	VkShaderModuleCreateInfo createInfo{};
-	createInfo.sType	= VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	createInfo.codeSize = spvCode.size() * sizeof(uint32_t);
-	createInfo.pCode	= spvCode.data();
-
-	if (vkCreateShaderModule(gpu_->device, &createInfo, nullptr, &fragmentShader_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create fragment shader module" << std::endl;
-		return;
-	}
-
-	VkPipelineShaderStageCreateInfo stageInfo{};
-	stageInfo.sType	 = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	stageInfo.stage	 = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stageInfo.module = fragmentShader_;
-	stageInfo.pName	 = "main";
-
-	shaderStages_.push_back(stageInfo);
-}
+void GraphicsPipeline::setFragmentShader(const std::vector<uint32_t>& spvCode) { setShader(gpu_, spvCode, fragmentShader_, "fragment"); }
 
 void GraphicsPipeline::setTaskShader(const std::vector<uint32_t>& spvCode) {
-	if (!gpu_) {
-		std::cerr << "GraphicsPipeline: GPU not initialized" << std::endl;
-		return;
-	}
-
-	if (!gpu_->meshShaderSupported) {
+	if (gpu_ && !gpu_->meshShaderSupported) {
 		std::cerr << "GraphicsPipeline: Task shader not supported on this device" << std::endl;
 		return;
 	}
-
-	VkShaderModuleCreateInfo createInfo{};
-	createInfo.sType	= VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	createInfo.codeSize = spvCode.size() * sizeof(uint32_t);
-	createInfo.pCode	= spvCode.data();
-
-	if (vkCreateShaderModule(gpu_->device, &createInfo, nullptr, &taskShader_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create task shader module" << std::endl;
-		return;
-	}
-
-	VkPipelineShaderStageCreateInfo stageInfo{};
-	stageInfo.sType	 = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	stageInfo.stage	 = VK_SHADER_STAGE_TASK_BIT_EXT;
-	stageInfo.module = taskShader_;
-	stageInfo.pName	 = "main";
-
-	shaderStages_.push_back(stageInfo);
-	useMeshShader_ = true;
+	setShader(gpu_, spvCode, taskShader_, "task");
+	useMeshShader_ = meshShader_ != VK_NULL_HANDLE || taskShader_ != VK_NULL_HANDLE;
 }
 
 void GraphicsPipeline::setMeshShader(const std::vector<uint32_t>& spvCode) {
-	if (!gpu_) {
-		std::cerr << "GraphicsPipeline: GPU not initialized" << std::endl;
-		return;
-	}
-
-	if (!gpu_->meshShaderSupported) {
+	if (gpu_ && !gpu_->meshShaderSupported) {
 		std::cerr << "GraphicsPipeline: Mesh shader not supported on this device" << std::endl;
 		return;
 	}
+	setShader(gpu_, spvCode, meshShader_, "mesh");
+	useMeshShader_ = meshShader_ != VK_NULL_HANDLE || taskShader_ != VK_NULL_HANDLE;
+}
 
-	VkShaderModuleCreateInfo createInfo{};
-	createInfo.sType	= VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	createInfo.codeSize = spvCode.size() * sizeof(uint32_t);
-	createInfo.pCode	= spvCode.data();
-
-	if (vkCreateShaderModule(gpu_->device, &createInfo, nullptr, &meshShader_) != VK_SUCCESS) {
-		std::cerr << "GraphicsPipeline: Failed to create mesh shader module" << std::endl;
+void GraphicsPipeline::waitFramesInFlight() {
+	if (!gpu_ || !gpu_->device || inFlightFences_.empty())
 		return;
-	}
-
-	VkPipelineShaderStageCreateInfo stageInfo{};
-	stageInfo.sType	 = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	stageInfo.stage	 = VK_SHADER_STAGE_MESH_BIT_EXT;
-	stageInfo.module = meshShader_;
-	stageInfo.pName	 = "main";
-
-	shaderStages_.push_back(stageInfo);
-	useMeshShader_ = true;
+	std::vector<VkFence> fences;
+	for (const auto& fence : inFlightFences_)
+		if (fence != VK_NULL_HANDLE)
+			fences.push_back(fence);
+	if (!fences.empty())
+		vkWaitForFences(gpu_->device, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, UINT64_MAX);
 }

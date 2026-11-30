@@ -2,6 +2,7 @@
 #define IMAGE_HPP
 
 #include "renderDevice.hpp"
+#include "utils/vkHandle.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -44,32 +45,40 @@ namespace renderApi {
 		ImageType	type			= ImageType::IMAGE_2D;
 		ImageUsage	usage			= ImageUsage::TEXTURE;
 		VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-		bool		generateMipmaps = false;
 	};
 
 	class Image {
 	  public:
-		Image();
-		~Image();
+		// Empty: holds nothing until an image is moved into it.
+		Image() = default;
+		// Makes the image, its memory and its view; throws std::runtime_error when the GPU cannot.
+		Image(device::GPU* gpu, const ImageCreateInfo& info);
 
-		Image(const Image&)			   = delete;
-		Image& operator=(const Image&) = delete;
-		Image(Image&& other) noexcept;
-		Image& operator=(Image&& other) noexcept;
+		Image(Image&&) noexcept			   = default;
+		Image& operator=(Image&&) noexcept = default;
 
-		bool create(device::GPU* gpu, const ImageCreateInfo& info);
+		// Releases it now instead of when it goes; it is then empty.
 		void destroy();
 
-		bool uploadData(const void* data, size_t size);
+		// Fills level 0 of every layer (size must be at least width*height*depth*layers*bytes per pixel),
+		// makes the other levels from it when the format can be filtered, and leaves the image ready to
+		// be sampled.
 		bool uploadDataStaged(const void* data, size_t size);
 
+		// The layout is tracked on the CPU, from the transitions made here: after a render pass or
+		// commands that change it elsewhere, setCurrentLayout() says where it is.
 		void transitionLayout(VkCommandBuffer cmd, ImageLayout newLayout);
-		void transitionLayout(ImageLayout newLayout);
+		bool transitionLayout(ImageLayout newLayout);
+		void setCurrentLayout(ImageLayout layout) { currentLayout_ = layout; }
 
-		void generateMipmaps();
+		// Every level from level 0, which must be in TRANSFER_DST. False when the format cannot be
+		// blitted with linear filtering.
+		bool generateMipmaps();
 
-		void copyToBuffer(Buffer& buffer);
-		void copyFromBuffer(const Buffer& buffer);
+		// Level 0 of every layer; the image goes back to the layout it had.
+		bool copyToBuffer(Buffer& buffer);
+		// Level 0 of every layer; the image is then ready to be sampled.
+		bool copyFromBuffer(const Buffer& buffer);
 
 		VkImage		  getHandle() const { return image_; }
 		VkImageView	  getView() const { return imageView_; }
@@ -84,25 +93,32 @@ namespace renderApi {
 		bool		  isValid() const { return image_ != VK_NULL_HANDLE; }
 
 	  private:
-		device::GPU*	gpu_;
-		VkImage			image_;
-		VkImageView		imageView_;
-		VkDeviceMemory	memory_;
-		VkFormat		format_;
-		uint32_t		width_;
-		uint32_t		height_;
-		uint32_t		depth_;
-		uint32_t		mipLevels_;
-		uint32_t		arrayLayers_;
-		ImageType		type_;
-		ImageUsage		usage_;
-		ImageLayout		currentLayout_;
-		VkImageAspectFlags aspectMask_;
+		device::GPU* gpu_ = nullptr;
+		// Declared in the order they are made, so they are destroyed in the reverse one.
+		vk::DeviceMemory   memory_;
+		vk::Image		   image_;
+		vk::ImageView	   imageView_;
+		VkFormat		   format_		  = VK_FORMAT_UNDEFINED;
+		uint32_t		   width_		  = 0;
+		uint32_t		   height_		  = 0;
+		uint32_t		   depth_		  = 0;
+		uint32_t		   mipLevels_	  = 1;
+		uint32_t		   arrayLayers_	  = 1;
+		ImageType		   type_		  = ImageType::IMAGE_2D;
+		ImageUsage		   usage_		  = ImageUsage::TEXTURE;
+		ImageLayout		   currentLayout_ = ImageLayout::UNDEFINED;
+		VkImageAspectFlags aspectMask_	  = VK_IMAGE_ASPECT_COLOR_BIT;
 
 		VkImageUsageFlags getVkUsageFlags() const;
-		VkImageAspectFlags getAspectMask() const;
+		VkImageAspectFlags getAspectMask() const;	 // the view: depth alone for depth/stencil formats
+		VkImageAspectFlags getBarrierAspect() const; // barriers: depth and stencil together
+		size_t			   levelZeroSize() const;	 // bytes, 0 when the format size is not known
+		bool			   recordMipmaps(VkCommandBuffer cmd);
 		VkImageLayout	  convertLayout(ImageLayout layout) const;
 	};
+
+	// Bytes per pixel of the uncompressed formats in use, 0 for the others.
+	uint32_t formatBytesPerPixel(VkFormat format);
 
 	enum class FilterMode { NEAREST, LINEAR };
 
@@ -119,41 +135,41 @@ namespace renderApi {
 		float		minLod			= 0.0f;
 		float		maxLod			= VK_LOD_CLAMP_NONE;
 		float		mipLodBias		= 0.0f;
+		FilterMode	mipmapMode		= FilterMode::LINEAR;
+		// Depth comparison (shadow maps): the fetch returns the filtered result of the test.
+		bool		  compareEnable = false;
+		VkCompareOp	  compareOp		= VK_COMPARE_OP_ALWAYS;
+		VkBorderColor borderColor	= VK_BORDER_COLOR_INT_OPAQUE_BLACK;
 	};
 
 	class Sampler {
 	  public:
-		Sampler();
-		~Sampler();
+		Sampler() = default;
+		// Throws std::runtime_error when the GPU cannot make it.
+		Sampler(device::GPU* gpu, const SamplerCreateInfo& info);
 
-		Sampler(const Sampler&)			  = delete;
-		Sampler& operator=(const Sampler&) = delete;
-		Sampler(Sampler&& other) noexcept;
-		Sampler& operator=(Sampler&& other) noexcept;
+		Sampler(Sampler&&) noexcept			   = default;
+		Sampler& operator=(Sampler&&) noexcept = default;
 
-		bool create(device::GPU* gpu, const SamplerCreateInfo& info);
 		void destroy();
 
 		VkSampler getHandle() const { return sampler_; }
 		bool	  isValid() const { return sampler_ != VK_NULL_HANDLE; }
 
 	  private:
-		device::GPU* gpu_;
-		VkSampler	 sampler_;
+		device::GPU* gpu_ = nullptr;
+		vk::Sampler	 sampler_;
 	};
 
 	class Texture {
 	  public:
-		Texture();
-		~Texture();
+		Texture() = default;
+		// Throws std::runtime_error when the GPU cannot make the image or the sampler.
+		Texture(device::GPU* gpu, const ImageCreateInfo& imageInfo, const SamplerCreateInfo& samplerInfo);
 
-		Texture(const Texture&)			   = delete;
-		Texture& operator=(const Texture&) = delete;
-		Texture(Texture&& other) noexcept;
-		Texture& operator=(Texture&& other) noexcept;
+		Texture(Texture&&) noexcept			   = default;
+		Texture& operator=(Texture&&) noexcept = default;
 
-		bool create(device::GPU* gpu, const ImageCreateInfo& imageInfo, const SamplerCreateInfo& samplerInfo);
-		bool createFromFile(device::GPU* gpu, const char* filename, bool generateMipmaps = true);
 		void destroy();
 
 		bool uploadData(const void* data, size_t size);
@@ -169,47 +185,13 @@ namespace renderApi {
 		Sampler sampler_;
 	};
 
-	// Helper functions
-	inline Image createImage2D(device::GPU* gpu, uint32_t width, uint32_t height, VkFormat format, ImageUsage usage) {
-		ImageCreateInfo info{};
-		info.width	= width;
-		info.height = height;
-		info.format = format;
-		info.usage	= usage;
-		info.type	= ImageType::IMAGE_2D;
-
-		Image image;
-		image.create(gpu, info);
-		return image;
-	}
-
-	inline Texture createTexture2D(device::GPU*			gpu,
-								   uint32_t				width,
-								   uint32_t				height,
-								   VkFormat				format,
-								   const void*			data,
-								   size_t				dataSize,
-								   bool					generateMipmaps = false) {
-		ImageCreateInfo imageInfo{};
-		imageInfo.width				= width;
-		imageInfo.height			= height;
-		imageInfo.format			= format;
-		imageInfo.usage				= ImageUsage::TEXTURE;
-		imageInfo.type				= ImageType::IMAGE_2D;
-		imageInfo.generateMipmaps	= generateMipmaps;
-		imageInfo.mipLevels			= generateMipmaps ? static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1 : 1;
-
-		SamplerCreateInfo samplerInfo{};
-		samplerInfo.enableAnisotropy = true;
-		samplerInfo.maxAnisotropy	 = 16.0f;
-
-		Texture texture;
-		texture.create(gpu, imageInfo, samplerInfo);
-		if (data) {
-			texture.uploadData(data, dataSize);
-		}
-		return texture;
-	}
+	// The helpers below do not throw: on failure they log why and return an empty object
+	// (isValid() is false), for the code that reports errors by value.
+	Image	createImage2D(device::GPU* gpu, uint32_t width, uint32_t height, VkFormat format, ImageUsage usage);
+	Sampler createSampler(device::GPU* gpu, const SamplerCreateInfo& info);
+	// The texture is uploaded when data is given; a failed upload gives an empty texture too.
+	Texture createTexture2D(device::GPU* gpu, uint32_t width, uint32_t height, VkFormat format, const void* data, size_t dataSize,
+							bool generateMipmaps = false);
 
 }
 

@@ -18,59 +18,21 @@ using namespace renderApi::descriptor;
 // DescriptorSetManager Implementation
 // ============================================================================
 
-DescriptorSetManager::DescriptorSetManager()
-	: gpu_(nullptr), pool_(VK_NULL_HANDLE) {}
-
-DescriptorSetManager::~DescriptorSetManager() {
-	destroy();
-}
-
 DescriptorSet* DescriptorSetManager::createSet(uint32_t setIndex) {
-	// Check if set already exists at this index
-	for (size_t i = 0; i < setIndices_.size(); ++i) {
-		if (setIndices_[i] == setIndex) {
-			std::cerr << "Descriptor set at index " << setIndex << " already exists" << std::endl;
-			return &sets_[i];
-		}
-	}
-
-	// Insert at correct position to maintain sorted order
-	auto it = std::lower_bound(setIndices_.begin(), setIndices_.end(), setIndex);
-	size_t position = std::distance(setIndices_.begin(), it);
-
-	setIndices_.insert(it, setIndex);
-	sets_.insert(sets_.begin() + position, DescriptorSet());
-
-	return &sets_[position];
+	auto [it, created] = sets_.try_emplace(setIndex);
+	if (!created)
+		std::cerr << "Descriptor set at index " << setIndex << " already exists" << std::endl;
+	return &it->second;
 }
 
 DescriptorSet* DescriptorSetManager::getSet(uint32_t setIndex) {
-	for (size_t i = 0; i < setIndices_.size(); ++i) {
-		if (setIndices_[i] == setIndex) {
-			return &sets_[i];
-		}
-	}
-	return nullptr;
+	auto it = sets_.find(setIndex);
+	return it != sets_.end() ? &it->second : nullptr;
 }
 
-void DescriptorSetManager::removeSet(uint32_t setIndex) {
-	for (size_t i = 0; i < setIndices_.size(); ++i) {
-		if (setIndices_[i] == setIndex) {
-			sets_[i].destroy();
-			sets_.erase(sets_.begin() + i);
-			setIndices_.erase(setIndices_.begin() + i);
-			return;
-		}
-	}
-}
+void DescriptorSetManager::removeSet(uint32_t setIndex) { sets_.erase(setIndex); }
 
-void DescriptorSetManager::clearSets() {
-	for (auto& set : sets_) {
-		set.destroy();
-	}
-	sets_.clear();
-	setIndices_.clear();
-}
+void DescriptorSetManager::clearSets() { sets_.clear(); }
 
 bool DescriptorSetManager::createPool() {
 	if (!gpu_ || !gpu_->device) {
@@ -82,32 +44,12 @@ bool DescriptorSetManager::createPool() {
 	std::map<VkDescriptorType, uint32_t> typeCounts;
 	bool needsUpdateAfterBind = false;
 
-	for (const auto& set : sets_) {
+	for (const auto& [index, set] : sets_) {
 		for (const auto& binding : set.getBindings()) {
 			if (!binding.textureArray.empty()) {
 				needsUpdateAfterBind = true;
 			}
-			VkDescriptorType vkType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-			switch (binding.type) {
-			case DescriptorType::UNIFORM_BUFFER:
-				vkType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-				break;
-			case DescriptorType::STORAGE_BUFFER:
-				vkType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-				break;
-			case DescriptorType::COMBINED_IMAGE_SAMPLER:
-				vkType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-				break;
-			case DescriptorType::SAMPLED_IMAGE:
-				vkType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-				break;
-			case DescriptorType::STORAGE_IMAGE:
-				vkType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-				break;
-			case DescriptorType::SAMPLER:
-				vkType = VK_DESCRIPTOR_TYPE_SAMPLER;
-				break;
-			}
+			VkDescriptorType vkType = toVkDescriptorType(binding.type);
 			if (!binding.textureArray.empty()) {
 				typeCounts[vkType] += MAX_BINDLESS_TEXTURES;
 			} else {
@@ -137,12 +79,11 @@ bool DescriptorSetManager::createPool() {
 	poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
 	poolInfo.pPoolSizes = poolSizes.data();
 	poolInfo.maxSets = static_cast<uint32_t>(sets_.size());
-	poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
 	if (needsUpdateAfterBind) {
-		poolInfo.flags |= VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+		poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
 	}
 
-	if (vkCreateDescriptorPool(gpu_->device, &poolInfo, nullptr, &pool_) != VK_SUCCESS) {
+	if (vkCreateDescriptorPool(gpu_->device, &poolInfo, nullptr, pool_.replace(gpu_->device)) != VK_SUCCESS) {
 		std::cerr << "Failed to create descriptor pool" << std::endl;
 		return false;
 	}
@@ -164,7 +105,7 @@ bool DescriptorSetManager::build(renderApi::device::GPU* gpu) {
 	}
 
 	// Build each set
-	for (auto& set : sets_) {
+	for (auto& [index, set] : sets_) {
 		if (!set.build(gpu_, pool_)) {
 			std::cerr << "Failed to build descriptor set" << std::endl;
 			destroy();
@@ -176,25 +117,16 @@ bool DescriptorSetManager::build(renderApi::device::GPU* gpu) {
 }
 
 void DescriptorSetManager::destroy() {
-	if (!gpu_ || !gpu_->device) {
-		return;
-	}
-
-	for (auto& set : sets_) {
+	for (auto& [index, set] : sets_)
 		set.destroy();
-	}
-
-	if (pool_ != VK_NULL_HANDLE) {
-		vkDestroyDescriptorPool(gpu_->device, pool_, nullptr);
-		pool_ = VK_NULL_HANDLE;
-	}
+	pool_.reset();
 }
 
 std::vector<VkDescriptorSetLayout> DescriptorSetManager::getLayouts() const {
 	std::vector<VkDescriptorSetLayout> layouts;
 	layouts.reserve(sets_.size());
 
-	for (const auto& set : sets_) {
+	for (const auto& [index, set] : sets_) {
 		layouts.push_back(set.getLayout());
 	}
 
@@ -205,7 +137,7 @@ std::vector<VkDescriptorSet> DescriptorSetManager::getDescriptorSets() const {
 	std::vector<VkDescriptorSet> descriptorSets;
 	descriptorSets.reserve(sets_.size());
 
-	for (const auto& set : sets_) {
+	for (const auto& [index, set] : sets_) {
 		descriptorSets.push_back(set.getHandle());
 	}
 

@@ -2,9 +2,11 @@
 #define BUFFER_HPP
 
 #include "renderDevice.hpp"
+#include "utils/vkHandle.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
@@ -15,15 +17,29 @@ namespace renderApi {
 
 	class Buffer {
 	  public:
+		// Empty: holds nothing until a buffer is moved into it.
 		Buffer() = default;
-		~Buffer();
-		Buffer(const Buffer&)			 = delete;
-		Buffer& operator=(const Buffer&) = delete;
-		Buffer(Buffer&& other) noexcept;
-		Buffer& operator=(Buffer&& other) noexcept;
+		// Makes the buffer and its memory; throws std::runtime_error when the GPU cannot.
+		Buffer(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage = BufferUsage::STATIC);
 
-		bool create(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage = BufferUsage::STATIC);
+		// The buffer moved from is left empty (not mapped, size 0).
+		Buffer(Buffer&& other) noexcept { *this = std::move(other); }
+		Buffer& operator=(Buffer&& other) noexcept {
+			if (this != &other) {
+				buffer_		   = std::move(other.buffer_); // before the memory it is bound to goes
+				memory_		   = std::move(other.memory_);
+				gpu_		   = std::exchange(other.gpu_, nullptr);
+				deviceAddress_ = std::exchange(other.deviceAddress_, 0);
+				mapped_		   = std::exchange(other.mapped_, nullptr);
+				size_		   = std::exchange(other.size_, 0);
+				type_		   = other.type_;
+				usage_		   = other.usage_;
+			}
+			return *this;
+		}
+
 		bool resize(size_t newSize);
+		// Releases it now instead of when it goes; it is then empty.
 		void destroy();
 
 		bool upload(const void* data, size_t size, size_t offset = 0);
@@ -43,9 +59,9 @@ namespace renderApi {
 	  private:
 		bool allocate(VkMemoryPropertyFlags properties, bool deviceAddress);
 
-		device::GPU*	gpu_		   = nullptr;
-		VkBuffer		buffer_		   = VK_NULL_HANDLE;
-		VkDeviceMemory	memory_		   = VK_NULL_HANDLE;
+		device::GPU*	 gpu_ = nullptr;
+		vk::DeviceMemory memory_; // declared first: destroyed after the buffer bound to it
+		vk::Buffer		 buffer_;
 		VkDeviceAddress deviceAddress_ = 0;
 		void*			mapped_		   = nullptr;
 		size_t			size_		   = 0;
@@ -53,11 +69,9 @@ namespace renderApi {
 		BufferUsage		usage_		   = BufferUsage::STATIC;
 	};
 
-	inline Buffer createBuffer(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage = BufferUsage::STATIC) {
-		Buffer buffer;
-		buffer.create(gpu, size, type, usage);
-		return buffer;
-	}
+	// The helpers below do not throw: on failure they log why and return an empty buffer
+	// (isValid() is false), for the code that reports errors by value.
+	Buffer createBuffer(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage = BufferUsage::STATIC);
 
 	template <typename T>
 	Buffer createBuffer(device::GPU* gpu, const std::vector<T>& data, BufferType type, BufferUsage usage = BufferUsage::STATIC) {

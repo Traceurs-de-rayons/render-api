@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vulkan/vulkan_core.h>
 
@@ -41,38 +43,9 @@ namespace {
 	constexpr VkMemoryPropertyFlags kHostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 }
 
-Buffer::~Buffer() { destroy(); }
-
-Buffer::Buffer(Buffer&& other) noexcept
-	: gpu_(other.gpu_), buffer_(std::exchange(other.buffer_, VK_NULL_HANDLE)), memory_(std::exchange(other.memory_, VK_NULL_HANDLE)),
-	  deviceAddress_(std::exchange(other.deviceAddress_, 0)), mapped_(std::exchange(other.mapped_, nullptr)), size_(std::exchange(other.size_, 0)),
-	  type_(other.type_), usage_(other.usage_) {}
-
-Buffer& Buffer::operator=(Buffer&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		gpu_		   = other.gpu_;
-		buffer_		   = std::exchange(other.buffer_, VK_NULL_HANDLE);
-		memory_		   = std::exchange(other.memory_, VK_NULL_HANDLE);
-		deviceAddress_ = std::exchange(other.deviceAddress_, 0);
-		mapped_		   = std::exchange(other.mapped_, nullptr);
-		size_		   = std::exchange(other.size_, 0);
-		type_		   = other.type_;
-		usage_		   = other.usage_;
-	}
-	return *this;
-}
-
-bool Buffer::create(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage) {
-	destroy();
-	if (!gpu || !gpu->device || size == 0) {
-		std::cerr << "Buffer: " << (size == 0 ? "size is 0" : "GPU not initialized") << std::endl;
-		return false;
-	}
-	gpu_   = gpu;
-	size_  = size;
-	type_  = type;
-	usage_ = usage;
+Buffer::Buffer(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage) : gpu_(gpu), size_(size), type_(type), usage_(usage) {
+	if (!gpu || !gpu->device || size == 0)
+		throw std::runtime_error(std::string("Buffer: ") + (size == 0 ? "size is 0" : "GPU not initialized"));
 
 	const VkBufferUsageFlags flags = usageFlags(type);
 	VkBufferCreateInfo		 bufferInfo{};
@@ -80,12 +53,8 @@ bool Buffer::create(device::GPU* gpu, size_t size, BufferType type, BufferUsage 
 	bufferInfo.size		   = size;
 	bufferInfo.usage	   = flags;
 	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (vkCreateBuffer(gpu_->device, &bufferInfo, nullptr, &buffer_) != VK_SUCCESS) {
-		std::cerr << "Buffer: failed to create the buffer" << std::endl;
-		buffer_ = VK_NULL_HANDLE;
-		destroy();
-		return false;
-	}
+	if (vkCreateBuffer(gpu_->device, &bufferInfo, nullptr, buffer_.replace(gpu_->device)) != VK_SUCCESS)
+		throw std::runtime_error("Buffer: failed to create the buffer");
 
 	const bool deviceAddress = flags & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	bool	   allocated	 = false;
@@ -96,11 +65,8 @@ bool Buffer::create(device::GPU* gpu, size_t size, BufferType type, BufferUsage 
 	else
 		allocated = allocate(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, deviceAddress);
 
-	if (!allocated) {
-		std::cerr << "Buffer: no memory for " << size << " bytes" << std::endl;
-		destroy();
-		return false;
-	}
+	if (!allocated)
+		throw std::runtime_error("Buffer: no memory for " + std::to_string(size) + " bytes");
 
 	if (deviceAddress) {
 		VkBufferDeviceAddressInfo addressInfo{};
@@ -108,7 +74,15 @@ bool Buffer::create(device::GPU* gpu, size_t size, BufferType type, BufferUsage 
 		addressInfo.buffer = buffer_;
 		deviceAddress_	   = vkGetBufferDeviceAddress(gpu_->device, &addressInfo);
 	}
-	return true;
+}
+
+Buffer renderApi::createBuffer(device::GPU* gpu, size_t size, BufferType type, BufferUsage usage) {
+	try {
+		return Buffer(gpu, size, type, usage);
+	} catch (const std::exception& e) {
+		std::cerr << e.what() << std::endl;
+		return Buffer();
+	}
 }
 
 bool Buffer::allocate(VkMemoryPropertyFlags properties, bool deviceAddress) {
@@ -129,16 +103,13 @@ bool Buffer::allocate(VkMemoryPropertyFlags properties, bool deviceAddress) {
 		allocInfo.pNext = &flagsInfo;
 	}
 
-	if (vkAllocateMemory(gpu_->device, &allocInfo, nullptr, &memory_) != VK_SUCCESS) {
-		memory_ = VK_NULL_HANDLE;
+	if (vkAllocateMemory(gpu_->device, &allocInfo, nullptr, memory_.replace(gpu_->device)) != VK_SUCCESS)
 		return false;
-	}
 	const bool bound  = vkBindBufferMemory(gpu_->device, buffer_, memory_, 0) == VK_SUCCESS;
 	const bool mapped = !(properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
 						vkMapMemory(gpu_->device, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_) == VK_SUCCESS;
 	if (!bound || !mapped) {
-		vkFreeMemory(gpu_->device, memory_, nullptr);
-		memory_ = VK_NULL_HANDLE;
+		memory_.reset();
 		mapped_ = nullptr;
 		return false;
 	}
@@ -146,14 +117,8 @@ bool Buffer::allocate(VkMemoryPropertyFlags properties, bool deviceAddress) {
 }
 
 void Buffer::destroy() {
-	if (gpu_ && gpu_->device) {
-		if (memory_ != VK_NULL_HANDLE)
-			vkFreeMemory(gpu_->device, memory_, nullptr);
-		if (buffer_ != VK_NULL_HANDLE)
-			vkDestroyBuffer(gpu_->device, buffer_, nullptr);
-	}
-	buffer_		   = VK_NULL_HANDLE;
-	memory_		   = VK_NULL_HANDLE;
+	buffer_.reset();
+	memory_.reset();
 	deviceAddress_ = 0;
 	mapped_		   = nullptr;
 	size_		   = 0;
@@ -165,14 +130,14 @@ bool Buffer::resize(size_t newSize) {
 	if (newSize == size_)
 		return true;
 
-	Buffer resized;
-	if (!resized.create(gpu_, newSize, type_, usage_))
+	Buffer resized = createBuffer(gpu_, newSize, type_, usage_);
+	if (!resized.isValid())
 		return false;
 
 	const size_t kept = std::min(size_, newSize);
 	if (mapped_ && resized.mapped_)
 		std::memcpy(resized.mapped_, mapped_, kept);
-	else if (!gpu_->copyBuffer(buffer_, resized.buffer_, kept))
+	else if (!gpu_->copyBuffer(buffer_, resized.getHandle(), kept))
 		return false;
 
 	*this = std::move(resized);

@@ -11,12 +11,10 @@
 using namespace renderApi::gpuTask;
 
 void GpuTask::execute() {
-	if (!isBuilt_ || !gpu_ || !gpu_->device) {
-		std::cerr << "GpuTask not built" << std::endl;
-		return;
-	}
-
 	std::lock_guard<std::mutex> lock(executionMutex_);
+	// Checked under the lock: destroy() may have run since the GPU thread looked.
+	if (!isBuilt_ || !gpu_ || !gpu_->device)
+		return;
 
 	const bool usesSwapchain = !graphicsPipelines_.empty() && graphicsPipelines_[0]->getSwapchain() != VK_NULL_HANDLE;
 	uint32_t   imageIndex	 = 0;
@@ -24,34 +22,38 @@ void GpuTask::execute() {
 	if (!acquireFrame(usesSwapchain, imageIndex))
 		return;
 
+	// The command buffer of the frame whose fence was just waited for.
+	currentFrame_				  = usesSwapchain ? graphicsPipelines_[0]->getCurrentFrame() : 0;
 	VkCommandBuffer commandBuffer = commandBuffers_[currentFrame_];
 
-	vkResetCommandBuffer(commandBuffer, 0);
+	bool recorded = false;
+	{
+		std::lock_guard<std::recursive_mutex> state(stateMutex_);
 
-	VkCommandBufferBeginInfo beginInfo{};
-	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		VkCommandBufferBeginInfo beginInfo{};
+		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-	if (vkBeginCommandBuffer(commandBuffer, &beginInfo) != VK_SUCCESS) {
-		std::cerr << "Failed to begin command buffer" << std::endl;
+		if (vkResetCommandBuffer(commandBuffer, 0) != VK_SUCCESS || vkBeginCommandBuffer(commandBuffer, &beginInfo) != VK_SUCCESS) {
+			std::cerr << "Failed to begin command buffer" << std::endl;
+		} else {
+			if (queryPool_.isValid())
+				queryPool_.beginFrame(commandBuffer, currentFrame_);
+			recordCommands(commandBuffer, imageIndex, usesSwapchain);
+			recorded = vkEndCommandBuffer(commandBuffer) == VK_SUCCESS;
+			if (!recorded)
+				std::cerr << "Failed to end command buffer" << std::endl;
+		}
+	}
+
+	if (!recorded) {
+		if (usesSwapchain)
+			abortFrame(imageIndex);
 		return;
 	}
 
-	if (queryPool_ && queryPool_->isValid()) {
-		queryPool_->reset(commandBuffer);
-	}
-
-	recordCommands(commandBuffer, imageIndex, usesSwapchain);
-
-	if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
-		std::cerr << "Failed to end command buffer" << std::endl;
-		return;
-	}
-
-	if (!submitFrame(commandBuffer, imageIndex, usesSwapchain))
-		return;
-
-	currentFrame_ = (currentFrame_ + 1) % maxFramesInFlight_;
+	if (submitFrame(commandBuffer, imageIndex, usesSwapchain) && queryPool_.isValid())
+		queryPool_.markSubmitted();
 }
 
 void GpuTask::recordCommands(VkCommandBuffer commandBuffer, uint32_t imageIndex, bool usesSwapchain) {
@@ -59,10 +61,11 @@ void GpuTask::recordCommands(VkCommandBuffer commandBuffer, uint32_t imageIndex,
 		for (const auto& callback : recordingCallbacks_) {
 			callback(commandBuffer, currentFrame_, imageIndex);
 		}
-	} else if (!graphicsPipelines_.empty() && secondaryCommandBuffers_.empty()) {
-		recordGraphicsInline(commandBuffer, imageIndex, usesSwapchain);
-	} else if (!graphicsPipelines_.empty() && !secondaryCommandBuffers_.empty()) {
-		recordGraphicsSecondary(commandBuffer, imageIndex, usesSwapchain);
+	} else if (!graphicsPipelines_.empty() && !useCustomRecording_) {
+		if (usesSecondaries())
+			recordGraphicsSecondary(commandBuffer, imageIndex, usesSwapchain);
+		else
+			recordGraphicsInline(commandBuffer, imageIndex, usesSwapchain);
 	} else if (!pipelines_.empty() && !useCustomRecording_) {
 		recordCompute(commandBuffer);
 	}

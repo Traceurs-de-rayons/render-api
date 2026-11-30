@@ -5,41 +5,10 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <vulkan/vulkan_core.h>
 
 using namespace renderApi::query;
-
-QueryPool::QueryPool()
-	: gpu_(nullptr), queryPool_(VK_NULL_HANDLE), queryCount_(0), type_(QueryType::TIMESTAMP), timestampPeriod_(1.0f), currentQueryIndex_(0) {}
-
-QueryPool::~QueryPool() { destroy(); }
-
-QueryPool::QueryPool(QueryPool&& other) noexcept
-	: gpu_(other.gpu_), queryPool_(other.queryPool_), queryCount_(other.queryCount_), type_(other.type_),
-	  timestampPeriod_(other.timestampPeriod_), currentQueryIndex_(other.currentQueryIndex_),
-	  timestampNames_(std::move(other.timestampNames_)), timestampStartIndices_(std::move(other.timestampStartIndices_)) {
-	other.queryPool_ = VK_NULL_HANDLE;
-	other.queryCount_ = 0;
-	other.currentQueryIndex_ = 0;
-}
-
-QueryPool& QueryPool::operator=(QueryPool&& other) noexcept {
-	if (this != &other) {
-		destroy();
-		gpu_ = other.gpu_;
-		queryPool_ = other.queryPool_;
-		queryCount_ = other.queryCount_;
-		type_ = other.type_;
-		timestampPeriod_ = other.timestampPeriod_;
-		currentQueryIndex_ = other.currentQueryIndex_;
-		timestampNames_ = std::move(other.timestampNames_);
-		timestampStartIndices_ = std::move(other.timestampStartIndices_);
-		other.queryPool_ = VK_NULL_HANDLE;
-		other.queryCount_ = 0;
-		other.currentQueryIndex_ = 0;
-	}
-	return *this;
-}
 
 VkQueryType QueryPool::convertQueryType(QueryType type) const {
 	switch (type) {
@@ -53,18 +22,12 @@ VkQueryType QueryPool::convertQueryType(QueryType type) const {
 	return VK_QUERY_TYPE_TIMESTAMP;
 }
 
-bool QueryPool::create(device::GPU* gpu, QueryType type, uint32_t queryCount) {
-	destroy();
-
-	gpu_ = gpu;
-	queryCount_ = queryCount;
-	type_ = type;
-	currentQueryIndex_ = 0;
-
-	if (!gpu_ || !gpu_->device) {
-		std::cerr << "GPU not initialized" << std::endl;
-		return false;
-	}
+QueryPool::QueryPool(device::GPU* gpu, QueryType type, uint32_t queryCount, uint32_t frameCount)
+	: gpu_(gpu), queryCount_(queryCount), type_(type) {
+	if (!gpu_ || !gpu_->device)
+		throw std::runtime_error("QueryPool: GPU not initialized");
+	if (queryCount == 0 || frameCount == 0)
+		throw std::runtime_error("QueryPool: no query");
 
 	// Get timestamp period from physical device properties
 	VkPhysicalDeviceProperties properties;
@@ -72,9 +35,9 @@ bool QueryPool::create(device::GPU* gpu, QueryType type, uint32_t queryCount) {
 	timestampPeriod_ = properties.limits.timestampPeriod;
 
 	VkQueryPoolCreateInfo poolInfo{};
-	poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-	poolInfo.queryType = convertQueryType(type_);
-	poolInfo.queryCount = queryCount_;
+	poolInfo.sType		= VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	poolInfo.queryType	= convertQueryType(type_);
+	poolInfo.queryCount = queryCount_ * frameCount;
 
 	if (type_ == QueryType::PIPELINE_STATISTICS) {
 		poolInfo.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
@@ -84,29 +47,30 @@ bool QueryPool::create(device::GPU* gpu, QueryType type, uint32_t queryCount) {
 									  VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
 	}
 
-	if (vkCreateQueryPool(gpu_->device, &poolInfo, nullptr, &queryPool_) != VK_SUCCESS) {
-		std::cerr << "Failed to create query pool" << std::endl;
-		return false;
+	if (vkCreateQueryPool(gpu_->device, &poolInfo, nullptr, queryPool_.replace(gpu_->device)) != VK_SUCCESS)
+		throw std::runtime_error("QueryPool: failed to create the pool");
+
+	frames_.resize(frameCount);
+}
+
+QueryPool renderApi::query::createTimestampPool(device::GPU* gpu, uint32_t maxTimestamps, uint32_t frameCount) {
+	try {
+		return QueryPool(gpu, QueryType::TIMESTAMP, maxTimestamps, frameCount);
+	} catch (const std::exception& e) {
+		std::cerr << e.what() << std::endl;
+		return QueryPool();
 	}
-
-	timestampNames_.reserve(queryCount_);
-	timestampStartIndices_.reserve(queryCount_ / 2);
-
-	return true;
 }
 
 void QueryPool::destroy() {
-	if (!gpu_ || !gpu_->device) return;
+	queryPool_.reset();
 
-	if (queryPool_ != VK_NULL_HANDLE) {
-		vkDestroyQueryPool(gpu_->device, queryPool_, nullptr);
-		queryPool_ = VK_NULL_HANDLE;
-	}
-
-	queryCount_ = 0;
-	currentQueryIndex_ = 0;
-	timestampNames_.clear();
-	timestampStartIndices_.clear();
+	std::lock_guard<std::mutex> lock(*mutex_);
+	queryCount_	   = 0;
+	frames_.clear();
+	current_	   = 0;
+	lastSubmitted_ = -1;
+	tracked_	   = false;
 }
 
 void QueryPool::writeTimestamp(VkCommandBuffer cmd, uint32_t queryIndex, VkPipelineStageFlagBits pipelineStage) {
@@ -114,13 +78,15 @@ void QueryPool::writeTimestamp(VkCommandBuffer cmd, uint32_t queryIndex, VkPipel
 		std::cerr << "Cannot write timestamp: invalid query pool or wrong type" << std::endl;
 		return;
 	}
-
 	if (queryIndex >= queryCount_) {
 		std::cerr << "Query index out of bounds: " << queryIndex << " >= " << queryCount_ << std::endl;
 		return;
 	}
 
-	vkCmdWriteTimestamp(cmd, pipelineStage, queryPool_, queryIndex);
+	std::lock_guard<std::mutex> lock(*mutex_);
+	vkCmdWriteTimestamp(cmd, pipelineStage, queryPool_, base(current_) + queryIndex);
+	auto& frame = frames_[current_];
+	frame.used	= std::max(frame.used, queryIndex + 1);
 }
 
 void QueryPool::beginTimestamp(VkCommandBuffer cmd, const std::string& name) {
@@ -129,16 +95,17 @@ void QueryPool::beginTimestamp(VkCommandBuffer cmd, const std::string& name) {
 		return;
 	}
 
-	if (currentQueryIndex_ >= queryCount_) {
+	std::lock_guard<std::mutex> lock(*mutex_);
+	auto& frame = frames_[current_];
+	if (frame.used >= queryCount_) {
 		std::cerr << "Query pool full: cannot begin timestamp '" << name << "'" << std::endl;
 		return;
 	}
 
-	timestampStartIndices_.push_back(currentQueryIndex_);
-	timestampNames_.push_back(name);
-
-	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, currentQueryIndex_);
-	currentQueryIndex_++;
+	frame.openScopes.push_back(frame.scopes.size());
+	frame.scopes.push_back({name, frame.used, UINT32_MAX});
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool_, base(current_) + frame.used);
+	frame.used++;
 }
 
 void QueryPool::endTimestamp(VkCommandBuffer cmd) {
@@ -147,33 +114,48 @@ void QueryPool::endTimestamp(VkCommandBuffer cmd) {
 		return;
 	}
 
-	if (timestampStartIndices_.empty()) {
+	std::lock_guard<std::mutex> lock(*mutex_);
+	auto& frame = frames_[current_];
+	if (frame.openScopes.empty()) {
 		std::cerr << "No timestamp to end: beginTimestamp() not called" << std::endl;
 		return;
 	}
-
-	if (currentQueryIndex_ >= queryCount_) {
+	if (frame.used >= queryCount_) {
 		std::cerr << "Query pool full: cannot end timestamp" << std::endl;
 		return;
 	}
 
-	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, currentQueryIndex_);
-	currentQueryIndex_++;
+	frame.scopes[frame.openScopes.back()].end = frame.used;
+	frame.openScopes.pop_back();
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool_, base(current_) + frame.used);
+	frame.used++;
 }
 
-void QueryPool::reset(VkCommandBuffer cmd) {
+void QueryPool::beginFrame(VkCommandBuffer cmd, uint32_t frameIndex) {
 	if (!isValid()) return;
 
-	vkCmdResetQueryPool(cmd, queryPool_, 0, queryCount_);
-	currentQueryIndex_ = 0;
-	timestampNames_.clear();
-	timestampStartIndices_.clear();
+	std::lock_guard<std::mutex> lock(*mutex_);
+	current_ = frameIndex % static_cast<uint32_t>(frames_.size());
+	vkCmdResetQueryPool(cmd, queryPool_, base(current_), queryCount_);
+	frames_[current_] = Frame{};
+	if (lastSubmitted_ == static_cast<int>(current_))
+		lastSubmitted_ = -1; // its results are gone
 }
+
+void QueryPool::markSubmitted() {
+	if (!isValid()) return;
+	std::lock_guard<std::mutex> lock(*mutex_);
+	frames_[current_].submitted = true;
+	lastSubmitted_				= static_cast<int>(current_);
+	tracked_					= true;
+}
+
+void QueryPool::reset(VkCommandBuffer cmd) { beginFrame(cmd, 0); }
 
 void QueryPool::resetRange(VkCommandBuffer cmd, uint32_t firstQuery, uint32_t queryCount) {
 	if (!isValid()) return;
 
-	if (firstQuery + queryCount > queryCount_) {
+	if (firstQuery + queryCount > queryCount_ * frames_.size()) {
 		std::cerr << "Query range out of bounds" << std::endl;
 		return;
 	}
@@ -181,34 +163,47 @@ void QueryPool::resetRange(VkCommandBuffer cmd, uint32_t firstQuery, uint32_t qu
 	vkCmdResetQueryPool(cmd, queryPool_, firstQuery, queryCount);
 }
 
-bool QueryPool::getResults(std::vector<uint64_t>& results, bool wait) {
-	if (!isValid()) return false;
+// The last submitted frame; without markSubmitted ever called, the frame being recorded.
+const QueryPool::Frame* QueryPool::readableFrame(uint32_t& frameIndex) const {
+	if (!tracked_) {
+		frameIndex = current_;
+		return &frames_[current_];
+	}
+	if (lastSubmitted_ < 0 || !frames_[lastSubmitted_].submitted)
+		return nullptr;
+	frameIndex = static_cast<uint32_t>(lastSubmitted_);
+	return &frames_[frameIndex];
+}
 
-	results.resize(queryCount_);
+// Only the queries written in the frame: waiting on one never written would never return.
+bool QueryPool::readResults(uint32_t frame, uint32_t count, std::vector<uint64_t>& results, bool wait) {
+	results.assign(count, 0);
+	if (count == 0)
+		return true;
 
 	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
-	if (wait) {
+	if (wait)
 		flags |= VK_QUERY_RESULT_WAIT_BIT;
-	}
 
-	VkResult result = vkGetQueryPoolResults(gpu_->device,
-											queryPool_,
-											0,
-											queryCount_,
-											results.size() * sizeof(uint64_t),
-											results.data(),
-											sizeof(uint64_t),
-											flags);
-
+	VkResult result = vkGetQueryPoolResults(gpu_->device, queryPool_, base(frame), count, results.size() * sizeof(uint64_t), results.data(),
+											sizeof(uint64_t), flags);
+	if (result == VK_NOT_READY)
+		return false;
 	if (result != VK_SUCCESS) {
-		if (result == VK_NOT_READY) {
-			return false;
-		}
 		std::cerr << "Failed to get query pool results" << std::endl;
 		return false;
 	}
-
 	return true;
+}
+
+bool QueryPool::getResults(std::vector<uint64_t>& results, bool wait) {
+	if (!isValid()) return false;
+	std::lock_guard<std::mutex> lock(*mutex_);
+	uint32_t	 index = 0;
+	const Frame* frame = readableFrame(index);
+	if (!frame)
+		return false;
+	return readResults(index, frame->used, results, wait);
 }
 
 bool QueryPool::getTimestampResults(std::vector<TimestampResult>& results) {
@@ -216,38 +211,30 @@ bool QueryPool::getTimestampResults(std::vector<TimestampResult>& results) {
 		return false;
 	}
 
-	if (timestampStartIndices_.empty()) {
-		return true; // No timestamps recorded
-	}
+	std::lock_guard<std::mutex> lock(*mutex_);
+	results.clear();
+	uint32_t	 index = 0;
+	const Frame* frame = readableFrame(index);
+	if (!frame)
+		return false; // nothing submitted yet
+	if (frame->scopes.empty())
+		return true;
 
 	std::vector<uint64_t> rawResults;
-	if (!getResults(rawResults, true)) {
+	if (!readResults(index, frame->used, rawResults, true))
 		return false;
-	}
 
-	results.clear();
-	results.reserve(timestampStartIndices_.size());
-
-	for (size_t i = 0; i < timestampStartIndices_.size(); ++i) {
-		uint32_t startIdx = timestampStartIndices_[i];
-		uint32_t endIdx = startIdx + 1;
-
-		if (endIdx >= rawResults.size()) {
-			break;
-		}
-
+	results.reserve(frame->scopes.size());
+	for (const auto& scope : frame->scopes) {
+		if (scope.end == UINT32_MAX || scope.end >= rawResults.size())
+			continue; // still open
 		TimestampResult result;
-		result.name = timestampNames_[i];
-		result.startTime = rawResults[startIdx];
-		result.endTime = rawResults[endIdx];
-
-		// Convert to milliseconds
-		uint64_t duration = result.endTime - result.startTime;
-		result.durationMs = (double)duration * (double)timestampPeriod_ / 1000000.0;
-
+		result.name		  = scope.name;
+		result.startTime  = rawResults[scope.start];
+		result.endTime	  = rawResults[scope.end];
+		result.durationMs = static_cast<double>(result.endTime - result.startTime) * static_cast<double>(timestampPeriod_) / 1000000.0;
 		results.push_back(result);
 	}
-
 	return true;
 }
 
@@ -256,13 +243,16 @@ double QueryPool::getTimingMs(uint32_t startIndex, uint32_t endIndex) {
 		return 0.0;
 	}
 
-	if (startIndex >= queryCount_ || endIndex >= queryCount_) {
-		std::cerr << "Query indices out of bounds" << std::endl;
+	std::lock_guard<std::mutex> lock(*mutex_);
+	uint32_t	 index = 0;
+	const Frame* frame = readableFrame(index);
+	if (!frame || startIndex >= frame->used || endIndex >= frame->used) {
+		std::cerr << "Query indices out of bounds (not written in the frame read)" << std::endl;
 		return 0.0;
 	}
 
 	std::vector<uint64_t> results;
-	if (!getResults(results, true)) {
+	if (!readResults(index, frame->used, results, true)) {
 		return 0.0;
 	}
 

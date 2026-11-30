@@ -11,6 +11,8 @@
 
 using namespace renderApi::device;
 
+// Graphics on the first family that has it; compute and transfer on families of their own when
+// the card has some (they then run beside the graphics work), else on the graphics family.
 QueueFamilies renderApi::device::findQueueFamilies(VkPhysicalDevice device) {
 	QueueFamilies families;
 
@@ -19,30 +21,26 @@ QueueFamilies renderApi::device::findQueueFamilies(VkPhysicalDevice device) {
 	std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
 	vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, queueFamilies.data());
 
-	for (uint32_t i = 0; i < queueFamilyCount; i++) {
-		if (queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT && families.graphicsFamily < 0) families.graphicsFamily = i;
-		if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT && families.computeFamily < 0) families.computeFamily = i;
-		if (queueFamilies[i].queueFlags & VK_QUEUE_TRANSFER_BIT && !(queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-			families.transferFamily < 0)
-			families.transferFamily = i;
-	}
+	auto dedicated = [&](VkQueueFlags flag) {
+		for (uint32_t i = 0; i < queueFamilyCount; i++)
+			if ((queueFamilies[i].queueFlags & flag) && !(queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+				return static_cast<int>(i);
+		return -1;
+	};
 
-	if (families.transferFamily < 0) families.transferFamily = families.graphicsFamily;
+	for (uint32_t i = 0; i < queueFamilyCount && families.graphicsFamily < 0; i++)
+		if (queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)
+			families.graphicsFamily = static_cast<int>(i);
+
+	families.computeFamily = dedicated(VK_QUEUE_COMPUTE_BIT);
+	if (families.computeFamily < 0)
+		families.computeFamily = families.graphicsFamily;
+
+	families.transferFamily = dedicated(VK_QUEUE_TRANSFER_BIT);
+	if (families.transferFamily < 0)
+		families.transferFamily = families.computeFamily;
 
 	return families;
-}
-
-uint32_t renderApi::device::findMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties) {
-	VkPhysicalDeviceMemoryProperties memProperties;
-	vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
-
-	for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
-		if ((typeFilter & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties) {
-			return i;
-		}
-	}
-
-	throw std::runtime_error("Failed to find suitable memory type!");
 }
 
 bool renderApi::device::queueSupportsPresentation(VkPhysicalDevice physicalDevice, uint32_t familyIndex, VkSurfaceKHR surface) {
@@ -98,101 +96,83 @@ VkPhysicalDevice renderApi::device::selectBestPhysicalDevice(VkInstance instance
 	return devices[0].device;
 }
 
+// The command pool of the one-time commands, on the family of submitQueue().
 InitDeviceResult renderApi::device::finishDeviceInitialization(GPU& gpu) {
 	if (!gpu.device) return VK_CREATE_DEVICE_FAILED;
 
-	gpu.queueFamilies = findQueueFamilies(gpu.physicalDevice);
-
 	VkCommandPoolCreateInfo poolInfo{};
 	poolInfo.sType			  = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-	poolInfo.queueFamilyIndex = gpu.queueFamilies.graphicsFamily >= 0 ? gpu.queueFamilies.graphicsFamily : gpu.queueFamilies.computeFamily;
+	if (gpu.submitFamily() < 0)
+		return VK_CREATE_DEVICE_FAILED; // no queue to run anything on
+	poolInfo.queueFamilyIndex = static_cast<uint32_t>(gpu.submitFamily());
 	poolInfo.flags			  = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 
-	if (vkCreateCommandPool(gpu.device, &poolInfo, nullptr, &gpu.commandPool) != VK_SUCCESS) return VK_CREATE_DEVICE_FAILED;
+	if (vkCreateCommandPool(gpu.device, &poolInfo, nullptr, gpu.commandPool.replace(gpu.device)) != VK_SUCCESS)
+		return VK_CREATE_DEVICE_FAILED;
 
 	return INIT_DEVICE_SUCCESS;
 }
 
 GPU::~GPU() {
 	running = false;
-
-	if (finishCode.valid()) {
-		auto status = finishCode.wait_for(std::chrono::seconds(5));
-		if (status == std::future_status::timeout) {
-			std::cerr << "Warning: GPU thread '" << name << "' did not finish in time, forcing cleanup" << std::endl;
-		}
-	}
-	cleanup();
+	// The thread runs tasks on the device: it is waited for, however long it takes, before
+	// anything it may use is destroyed.
+	if (finishCode.valid())
+		finishCode.wait();
+	waitIdle();
+	// The members then go: transfer resources and command pool, then the device.
 }
 
-void GPU::cleanup() {
-	if (device) {
-		vkDeviceWaitIdle(device);
-		destroyTransfer();
-
-		if (commandPool) {
-			vkDestroyCommandPool(device, commandPool, nullptr);
-			commandPool = VK_NULL_HANDLE;
-		}
-
-		vkDestroyDevice(device, nullptr);
-		device = VK_NULL_HANDLE;
-	}
-
-	graphicsQueues.clear();
-	computeQueues.clear();
-	transferQueues.clear();
-	presentQueues.clear();
-	physicalDevice = VK_NULL_HANDLE;
-	instance	   = VK_NULL_HANDLE;
-}
-
-VkCommandBuffer GPU::beginOneTimeCommands() {
+OneTimeCommands::OneTimeCommands(GPU& gpu) : gpu_(gpu), poolLock_(gpu.commandPoolMutex) {
 	VkCommandBufferAllocateInfo allocInfo{};
 	allocInfo.sType				 = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 	allocInfo.level				 = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	allocInfo.commandPool		 = commandPool;
+	allocInfo.commandPool		 = gpu_.commandPool;
 	allocInfo.commandBufferCount = 1;
-
-	VkCommandBuffer commandBuffer;
-	vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer);
+	if (vkAllocateCommandBuffers(gpu_.device, &allocInfo, &cmd_) != VK_SUCCESS) {
+		cmd_ = VK_NULL_HANDLE;
+		throw std::runtime_error("GPU '" + gpu_.name + "': failed to allocate a command buffer");
+	}
 
 	VkCommandBufferBeginInfo beginInfo{};
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-	vkBeginCommandBuffer(commandBuffer, &beginInfo);
-
-	return commandBuffer;
+	if (vkBeginCommandBuffer(cmd_, &beginInfo) != VK_SUCCESS) {
+		vkFreeCommandBuffers(gpu_.device, gpu_.commandPool, 1, &cmd_);
+		throw std::runtime_error("GPU '" + gpu_.name + "': failed to begin a command buffer");
+	}
+	recording_ = true;
 }
 
-void GPU::endOneTimeCommands(VkCommandBuffer commandBuffer) {
-	vkEndCommandBuffer(commandBuffer);
+OneTimeCommands::~OneTimeCommands() { vkFreeCommandBuffers(gpu_.device, gpu_.commandPool, 1, &cmd_); }
+
+bool OneTimeCommands::submit() {
+	if (!recording_)
+		return false;
+	recording_ = false;
+	if (vkEndCommandBuffer(cmd_) != VK_SUCCESS)
+		return false;
+
+	const VkQueue queue = gpu_.submitQueue();
+	if (queue == VK_NULL_HANDLE)
+		return false;
 
 	VkSubmitInfo submitInfo{};
 	submitInfo.sType			  = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submitInfo.commandBufferCount = 1;
-	submitInfo.pCommandBuffers	  = &commandBuffer;
+	submitInfo.pCommandBuffers	  = &cmd_;
 
-	VkQueue queue = !graphicsQueues.empty()	  ? graphicsQueues[0]
-					: !computeQueues.empty()  ? computeQueues[0]
-					: !transferQueues.empty() ? transferQueues[0]
-											  : nullptr;
-	if (queue) {
-		std::lock_guard<std::mutex> lock(queueMutex);
-		vkQueueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
-		vkQueueWaitIdle(queue);
+	// Only these commands are waited for, with their own fence: not the frames on the same queue,
+	// and the queue is free for the GPU thread meanwhile.
+	VkFenceCreateInfo fenceInfo{};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	vk::Fence fence;
+	if (vkCreateFence(gpu_.device, &fenceInfo, nullptr, fence.replace(gpu_.device)) != VK_SUCCESS)
+		return false;
+	{
+		std::lock_guard<std::mutex> lock(gpu_.queueMutex);
+		if (vkQueueSubmit(queue, 1, &submitInfo, fence) != VK_SUCCESS)
+			return false;
 	}
-
-	vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
-}
-
-VkQueue GPU::getPresentQueue() {
-	if (!presentQueues.empty()) {
-		return presentQueues[0];
-	}
-	if (!graphicsQueues.empty()) {
-		return graphicsQueues[0];
-	}
-	return VK_NULL_HANDLE;
+	return vkWaitForFences(gpu_.device, 1, fence.ptr(), VK_TRUE, UINT64_MAX) == VK_SUCCESS;
 }

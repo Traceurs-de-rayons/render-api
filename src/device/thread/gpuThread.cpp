@@ -8,6 +8,9 @@
 
 using namespace renderApi::device;
 
+// The tasks run under the task lock: code that changes what a task records (RenderGraph::resize in
+// raster-core) takes that lock to be sure no frame is being recorded. Only the frames without a
+// swapchain are waited for; swapchain frames stay in flight, their fences waited before reuse.
 gpuLoopThreadResult renderApi::device::gpuThreadLoop(GPU& gpu) {
 	while (gpu.running) {
 		std::vector<renderApi::gpuTask::GpuTask*> tasksToWait;
@@ -17,18 +20,15 @@ gpuLoopThreadResult renderApi::device::gpuThreadLoop(GPU& gpu) {
 
 		{
 			std::lock_guard<std::mutex> lock(gpu.GpuTasksMutex);
-
-			for (auto* task : gpu.GpuTasks) {
-				if (task && task->isBuilt() && task->isEnabled() && task->isAutoExecute() && task->takeFrame()) {
-					task->execute();
-					tasksToWait.push_back(task);
+			if (gpu.renderEnabled) {
+				for (auto* task : gpu.GpuTasks) {
+					if (task && task->isBuilt() && task->isEnabled() && task->isAutoExecute() && task->takeFrame()) {
+						task->execute();
+						tasksToWait.push_back(task);
+					}
 				}
-			}
-
-			if (!tasksToWait.empty()) {
-				for (auto* task : tasksToWait) {
-					task->wait();
-				}
+				for (auto* task : tasksToWait)
+					task->waitOffscreenFrame();
 			}
 		}
 
@@ -38,5 +38,5 @@ gpuLoopThreadResult renderApi::device::gpuThreadLoop(GPU& gpu) {
 			std::this_thread::yield();
 		}
 	}
-	return THEARD_LOOP_SUCCESS;
+	return THREAD_LOOP_SUCCESS;
 }

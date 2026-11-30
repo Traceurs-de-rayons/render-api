@@ -20,6 +20,8 @@ typedef struct VkPhysicalDeviceMeshShaderFeaturesEXT {
 	VkBool32		 primitiveFragmentShadingRateMeshShader;
 	VkBool32		 meshShaderQueries;
 } VkPhysicalDeviceMeshShaderFeaturesEXT;
+
+typedef void(VKAPI_PTR* PFN_vkCmdDrawMeshTasksEXT)(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
 #endif
 
 #ifndef VK_QUEUE_VIDEO_DECODE_BIT_KHR

@@ -2,7 +2,9 @@
 #define RENDER_DEVICE_HPP
 
 #include "../gpuTask/gpuTask.hpp"
+#include "../utils/extMeshShaderCompat.hpp"
 #include "../utils/utils.hpp"
+#include "../utils/vkHandle.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -19,24 +21,26 @@ namespace renderApi::instance {
 
 namespace renderApi::device {
 
-	enum gpuLoopThreadResult { THEARD_LOOP_SUCCESS = 0 };
+	enum gpuLoopThreadResult : int { THREAD_LOOP_SUCCESS = 0 };
 
 	enum InitDeviceResult : int {
 		INIT_DEVICE_SUCCESS		 = 0,
-		EXTENTIONS_NOT_AVAILABLE = 1,
-		VK_GET_EXTENTION_FAILED	 = 2,
+		EXTENSIONS_NOT_AVAILABLE = 1,
+		VK_GET_EXTENSION_FAILED	 = 2,
 		VK_CREATE_DEVICE_FAILED	 = 3,
 		THREAD_INIT_FAILED		 = 4,
 		VK_INSTANCE_NULL		 = 5,
 		RENDER_INSTANCE_NULL	 = 6,
-		NO_PHYSICAL_DEVICE_FOUND = 7
+		NO_PHYSICAL_DEVICE_FOUND = 7,
+		FEATURES_NOT_SUPPORTED	 = 8
 	};
 
+	// With neither graphics nor compute queues asked for, the GPU gets one graphics queue.
 	struct Config {
 		VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
-		uint32_t		 graphics		= 0;
+		uint32_t		 graphics		= 1;
 		uint32_t		 compute		= 0;
-		uint32_t		 transfer		= 0;
+		uint32_t		 transfer		= 0; // for the user: the library copies on the graphics (else compute) queue
 		std::string		 name			= generateRandomString();
 	};
 
@@ -53,19 +57,20 @@ namespace renderApi::device {
 		int graphicsFamily = -1;
 		int computeFamily  = -1;
 		int transferFamily = -1;
-		int presentFamily  = -1;
 	};
 
+	// Owns the device and what the device-wide work needs. The members are destroyed in the reverse
+	// order of their declaration: everything made from the device goes before it.
 	struct GPU {
-		VkInstance								  instance		 = VK_NULL_HANDLE;
+		VkInstance								  instance		 = VK_NULL_HANDLE; // not owned
 		VkPhysicalDevice						  physicalDevice = VK_NULL_HANDLE;
-		VkDevice								  device		 = VK_NULL_HANDLE;
+		vk::Device								  device;
 		std::vector<VkQueue>					  graphicsQueues;
 		std::vector<VkQueue>					  computeQueues;
 		std::vector<VkQueue>					  transferQueues;
-		std::vector<VkQueue>					  presentQueues;
 		QueueFamilies							  queueFamilies;
-		VkCommandPool							  commandPool = VK_NULL_HANDLE;
+		vk::CommandPool							  commandPool;
+		std::recursive_mutex					  commandPoolMutex; // held by each OneTimeCommands while it lives
 		std::atomic<bool>						  running	  = false;
 		std::future<gpuLoopThreadResult>		  finishCode;
 		std::vector<renderApi::gpuTask::GpuTask*> GpuTasks;
@@ -74,26 +79,29 @@ namespace renderApi::device {
 		std::atomic<uint32_t>					  tasksLockRequests = 0;
 		std::mutex								  queueMutex;
 		std::string								  name;
-		std::atomic_bool						  renderEnabled = true;
+		std::atomic_bool						  renderEnabled = true; // off: the GPU thread runs no task
 
-		bool meshShaderSupported = false;
+		bool					 meshShaderSupported = false;
+		PFN_vkCmdDrawMeshTasksEXT cmdDrawMeshTasks	  = nullptr; // loaded when meshShaderSupported
+		VkPhysicalDeviceFeatures features{}; // the core features turned on at creation
 
 		// Copies between the CPU and buffers the CPU cannot see go through one staging buffer,
 		// command buffer and fence, made on first use and reused (transferMutex guards them).
 		struct Transfer {
-			VkCommandPool	pool	= VK_NULL_HANDLE;
-			VkCommandBuffer cmd		= VK_NULL_HANDLE;
-			VkFence			fence	= VK_NULL_HANDLE;
-			VkBuffer		staging = VK_NULL_HANDLE;
-			VkDeviceMemory	memory	= VK_NULL_HANDLE;
-			void*			mapped	= nullptr;
+			vk::CommandPool	 pool;
+			VkCommandBuffer	 cmd = VK_NULL_HANDLE; // freed with its pool
+			vk::Fence		 fence;
+			vk::DeviceMemory memory;
+			vk::Buffer		 staging;
+			void*			 mapped = nullptr;
 		} transfer;
 		std::mutex transferMutex;
 
+		GPU() = default;
+		// Stops the GPU thread and waits for the device before anything is destroyed.
 		~GPU();
-		void			cleanup();
-		VkCommandBuffer beginOneTimeCommands();
-		void			endOneTimeCommands(VkCommandBuffer commandBuffer);
+		GPU(const GPU&)			   = delete;
+		GPU& operator=(const GPU&) = delete;
 
 		// Synchronous copies, ordered after the work already submitted to the queue: they wait for
 		// the GPU to have finished with the buffer, and later work sees what they wrote.
@@ -102,6 +110,12 @@ namespace renderApi::device {
 		bool copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize size);
 		// Memory type with all the wanted properties, or UINT32_MAX when there is none.
 		uint32_t findMemoryTypeIndex(uint32_t typeBits, VkMemoryPropertyFlags properties) const;
+		// vkDeviceWaitIdle under queueMutex: it uses every queue, which no other thread may use meanwhile.
+		void waitIdle() {
+			std::lock_guard<std::mutex> lock(queueMutex);
+			if (device)
+				vkDeviceWaitIdle(device);
+		}
 
 		std::unique_lock<std::mutex> lockTasks() {
 			++tasksLockRequests;
@@ -109,23 +123,51 @@ namespace renderApi::device {
 			--tasksLockRequests;
 			return lock;
 		}
-		VkQueue			getPresentQueue();
+		// The graphics queue: it presents too (createSwapchain checks that the surface accepts it).
+		VkQueue getPresentQueue() const { return getGraphicsQueue(); }
 
 	  private:
 		bool createTransfer();
 		void destroyTransfer();
 		bool runTransfer(const std::function<void(VkCommandBuffer)>& record);
-		VkQueue submitQueue() const;
 
 	  public:
+		// Queue of the one-time and transfer commands, and its family (the family of their command pools):
+		// graphics, else compute.
+		VkQueue submitQueue() const;
+		int		submitFamily() const;
+		// Queue a task submits to, and its family: graphics for a task that draws, the queue of the
+		// copies (submitQueue) for a compute task, so that both use the resources from one family.
+		VkQueue taskQueue(bool graphics) const;
+		int		taskFamily(bool graphics) const;
 
 		VkInstance getInstance() const { return instance; }
 		VkPhysicalDevice getPhysicalDevice() const { return physicalDevice; }
 		VkDevice getDevice() const { return device; }
 		VkQueue getGraphicsQueue() const { return graphicsQueues.empty() ? VK_NULL_HANDLE : graphicsQueues[0]; }
 		uint32_t getGraphicsQueueFamilyIndex() const { return queueFamilies.graphicsFamily; }
-		VkCommandBuffer beginSingleTimeCommands() { return beginOneTimeCommands(); }
-		void endSingleTimeCommands(VkCommandBuffer cmd) { endOneTimeCommands(cmd); }
+	};
+
+	// A command buffer recorded once and run right away, from any thread (they take turns on the pool). submit() runs it and waits for it; the
+	// buffer is freed when the object goes, whether it was submitted or not (early return,
+	// exception). Throws when the buffer cannot be made.
+	class OneTimeCommands {
+	  public:
+		explicit OneTimeCommands(GPU& gpu);
+		~OneTimeCommands();
+
+		OneTimeCommands(const OneTimeCommands&)			   = delete;
+		OneTimeCommands& operator=(const OneTimeCommands&) = delete;
+
+		operator VkCommandBuffer() const { return cmd_; }
+
+		bool submit();
+
+	  private:
+		GPU&									gpu_;
+		std::unique_lock<std::recursive_mutex> poolLock_; // the pool is used by one thread at a time
+		VkCommandBuffer							cmd_	   = VK_NULL_HANDLE;
+		bool			recording_ = false;
 	};
 
 	gpuLoopThreadResult				gpuThreadLoop(renderApi::device::GPU& gpu);
@@ -133,7 +175,6 @@ namespace renderApi::device {
 	VkPhysicalDevice				selectBestPhysicalDevice(VkInstance instance);
 	InitDeviceResult				finishDeviceInitialization(GPU& gpu);
 	QueueFamilies					findQueueFamilies(VkPhysicalDevice device);
-	uint32_t						findMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties);
 	bool							queueSupportsPresentation(VkPhysicalDevice physicalDevice, uint32_t familyIndex, VkSurfaceKHR surface);
 };
 

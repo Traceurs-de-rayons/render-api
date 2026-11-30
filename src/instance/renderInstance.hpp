@@ -1,4 +1,4 @@
-																																																		#ifndef RENDER_INSTANCE_HPP
+#ifndef RENDER_INSTANCE_HPP
 #define RENDER_INSTANCE_HPP
 
 #include "renderDevice.hpp"
@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <sys/types.h>
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
@@ -15,8 +14,8 @@ namespace renderApi::instance {
 
 	enum InitInstanceResult {
 		INIT_VK_INSTANCE_SUCCESS  = 0,
-		EXTENTIONS_NOT_AVAILABLE  = 1,
-		VK_GET_EXTENTION_FAILED	  = 2,
+		EXTENSIONS_NOT_AVAILABLE  = 1,
+		VK_GET_EXTENSION_FAILED	  = 2,
 		VK_CREATE_INSTANCE_FAILED = 3
 	};
 
@@ -49,22 +48,20 @@ namespace renderApi::instance {
 
 	class RenderInstance {
 	  private:
-		VkInstance								  instance_;
+		vk::Instance							  instance_; // declared first: destroyed after the GPUs
 		Config									  config_;
-		std::vector<std::unique_ptr<device::GPU>> gpus_;
-
-		device::QueueFamilies	 findQueueFamilies(VkPhysicalDevice device);
-		device::InitDeviceResult finishDeviceInitialization(device::GPU& gpu);
+		std::vector<std::unique_ptr<device::GPU>> gpus_; // a GPU holds a thread and mutexes: it never moves
 
 	  public:
-		RenderInstance(const Config& config);
-		~RenderInstance();
+		// Throws std::runtime_error when Vulkan cannot make the instance.
+		explicit RenderInstance(const Config& config);
 
 		RenderInstance(const RenderInstance&)			 = delete;
 		RenderInstance& operator=(const RenderInstance&) = delete;
 
-		RenderInstance(RenderInstance&&)			= default;
-		RenderInstance& operator=(RenderInstance&&) = default;
+		// Handed out by pointer (getInstance()) and holding GPUs that point back to it: never moved.
+		RenderInstance(RenderInstance&&)			= delete;
+		RenderInstance& operator=(RenderInstance&&) = delete;
 
 		device::InitDeviceResult addGPU(const device::Config& config = device::Config());
 

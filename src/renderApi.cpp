@@ -3,26 +3,33 @@
 #include "renderDevice.hpp"
 #include "renderInstance.hpp"
 
+#include <deque>
 #include <exception>
 #include <iostream>
 #include <string>
-#include <vector>
 #include <vulkan/vulkan_core.h>
 
 using namespace renderApi;
 using namespace renderApi::instance;
 
+namespace {
+	std::deque<RenderInstance>& instances() {
+		static std::deque<RenderInstance> instances;
+		return instances;
+	}
+}
+
 InitInstanceResult renderApi::initNewInstance(const Config& config) {
 	try {
-		for (const char* extention : config.extensions)
-			if (!isInstanceExtensionAvailable(extention)) return EXTENTIONS_NOT_AVAILABLE;
+		for (const char* extension : config.extensions)
+			if (!isInstanceExtensionAvailable(extension)) return EXTENSIONS_NOT_AVAILABLE;
 	} catch (const std::exception& e) {
 		std::cerr << "Error initializing render instance: " << e.what() << std::endl;
-		return VK_GET_EXTENTION_FAILED;
+		return VK_GET_EXTENSION_FAILED;
 	}
 
 	try {
-		getInstancesVector().emplace_back(config);
+		instances().emplace_back(config);
 	} catch (const std::exception& e) {
 		std::cerr << "Error initializing render instance: " << e.what() << std::endl;
 		return VK_CREATE_INSTANCE_FAILED;
@@ -30,19 +37,15 @@ InitInstanceResult renderApi::initNewInstance(const Config& config) {
 	return INIT_VK_INSTANCE_SUCCESS;
 }
 
-std::vector<instance::RenderInstance>& renderApi::getInstances() {
-	return getInstancesVector();
-}
+std::deque<instance::RenderInstance>& renderApi::getInstances() { return instances(); }
 
 instance::RenderInstance* renderApi::getInstance(int index) {
-	auto& instances = getInstancesVector();
-	return instances.empty() ? nullptr : instances.size() ? &instances[index] : nullptr;
+	auto& all = instances();
+	return index >= 0 && static_cast<size_t>(index) < all.size() ? &all[index] : nullptr;
 }
 
-instance::RenderInstance* renderApi::getInstance(std::string name) {
-	auto& instances = getInstancesVector();
-
-	for (auto& instance : instances) {
+instance::RenderInstance* renderApi::getInstance(const std::string& name) {
+	for (auto& instance : instances()) {
 		if (instance.getConfig().instanceName == name)
 			return &instance;
 	}
@@ -51,15 +54,13 @@ instance::RenderInstance* renderApi::getInstance(std::string name) {
 }
 
 void renderApi::Api::cleanup() {
-	getInstancesVector().clear();
+	instances().clear();
 }
 
-void renderApi::toogleRender() {
-	auto& instances = getInstancesVector();
-	for (auto& instance : instances) {
+void renderApi::toggleRender() {
+	for (auto& instance : instances()) {
 	    for (auto& gpu : instance.getGPUs()) {
 			gpu->renderEnabled = !gpu->renderEnabled;
-			std::cout << "GPU " << gpu->name << " renderEnabled: " << gpu->renderEnabled << std::endl;
 		}
 	}
 }
