@@ -134,6 +134,8 @@ InitDeviceResult RenderInstance::addGPU(const device::Config& config) {
 			{supported12.descriptorBindingPartiallyBound, "descriptorBindingPartiallyBound"},
 			{supported12.descriptorBindingSampledImageUpdateAfterBind, "descriptorBindingSampledImageUpdateAfterBind"},
 			{supported12.shaderSampledImageArrayNonUniformIndexing, "shaderSampledImageArrayNonUniformIndexing"},
+			// The bindless table is written while frames that bind it are in flight.
+			{supported12.descriptorBindingUpdateUnusedWhilePending, "descriptorBindingUpdateUnusedWhilePending"},
 	};
 	for (const auto& [has, featureName] : required) {
 		if (!has) {
@@ -150,6 +152,7 @@ InitDeviceResult RenderInstance::addGPU(const device::Config& config) {
 	vulkan12Features.descriptorBindingPartiallyBound			  = VK_TRUE;
 	vulkan12Features.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
 	vulkan12Features.shaderSampledImageArrayNonUniformIndexing	  = VK_TRUE;
+	vulkan12Features.descriptorBindingUpdateUnusedWhilePending	  = VK_TRUE;
 	vulkan12Features.descriptorBindingVariableDescriptorCount	  = supported12.descriptorBindingVariableDescriptorCount;
 
 	VkPhysicalDeviceVulkan11Features vulkan11Features{};
@@ -209,7 +212,7 @@ InitDeviceResult RenderInstance::addGPU(const device::Config& config) {
 		}
 	}
 
-	auto initResult = finishDeviceInitialization(*gpu);
+	auto initResult = finishDeviceInitialization(*gpu, config.bindlessCapacity);
 	if (initResult != INIT_DEVICE_SUCCESS) return initResult;
 
 	std::cout << "GPU created: " << gpu->name << std::endl;

@@ -56,10 +56,13 @@ namespace renderApi::gpuTask {
 			return false;
 		}
 
+		// Set 0: the task's set, set 1: the bindless table of the GPU.
+		const auto setLayouts = gpu_->bindless.pipelineSetLayouts(descriptorSetLayout);
+
 		VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
 		pipelineLayoutInfo.sType		  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-		pipelineLayoutInfo.setLayoutCount = descriptorSetLayout != VK_NULL_HANDLE ? 1 : 0;
-		pipelineLayoutInfo.pSetLayouts	  = descriptorSetLayout != VK_NULL_HANDLE ? &descriptorSetLayout : nullptr;
+		pipelineLayoutInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
+		pipelineLayoutInfo.pSetLayouts	  = setLayouts.empty() ? nullptr : setLayouts.data();
 		pipelineLayoutInfo.pushConstantRangeCount = static_cast<uint32_t>(pushConstantRanges_.size());
 		pipelineLayoutInfo.pPushConstantRanges = pushConstantRanges_.empty() ? nullptr : pushConstantRanges_.data();
 

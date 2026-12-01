@@ -1,6 +1,7 @@
 #include "descriptor/descriptorSetManager.hpp"
 #include "gpuTask.hpp"
 #include "pipeline/computePipeline.hpp"
+#include "renderDevice.hpp"
 
 #include <cstdint>
 #include <vulkan/vulkan.h>
@@ -18,6 +19,7 @@ void GpuTask::recordCompute(VkCommandBuffer commandBuffer) {
 		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->getPipeline());
 		if (descriptorSet != VK_NULL_HANDLE)
 			vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->getLayout(), 0, 1, &descriptorSet, 0, nullptr);
+		gpu_->bindless.bind(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->getLayout());
 		for (const auto& pc : pushConstants_)
 			vkCmdPushConstants(commandBuffer, pipeline->getLayout(), pc.stageFlags, pc.offset, pc.size, pc.data.data());
 		vkCmdDispatch(commandBuffer, pipeline->groupCountX_, pipeline->groupCountY_, pipeline->groupCountZ_);

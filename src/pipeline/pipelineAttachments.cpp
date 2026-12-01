@@ -27,18 +27,24 @@ bool GraphicsPipeline::createAttachments(uint32_t width, uint32_t height) {
 			colorImages_.emplace_back(gpu_, info);
 		}
 
-		info.usage	= ImageUsage::DEPTH_STENCIL;
-		info.format = depthFormat_;
-		depthImage_ = Image(gpu_, info);
+		if (depthEnabled_) {
+			info.usage	= ImageUsage::DEPTH_STENCIL;
+			info.format = depthFormat_;
+			depthImage_ = Image(gpu_, info);
+		} else {
+			depthImage_.destroy();
+		}
 	} catch (const std::exception& e) {
 		std::cerr << "GraphicsPipeline: attachments: " << e.what() << std::endl;
 		return false;
 	}
+	registerDepth();
 
 	std::vector<VkImageView> imageViews;
 	for (const auto& image : colorImages_)
 		imageViews.push_back(image.getView());
-	imageViews.push_back(depthImage_.getView());
+	if (depthEnabled_)
+		imageViews.push_back(depthImage_.getView());
 
 	VkFramebufferCreateInfo framebufferInfo{};
 	framebufferInfo.sType			= VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -57,6 +63,28 @@ bool GraphicsPipeline::createAttachments(uint32_t width, uint32_t height) {
 	return true;
 }
 
+// A multisampled depth is not a Texture2D: it gets no slot.
+void GraphicsPipeline::registerDepth() {
+	if (!depthImage_.isValid() || multisampling_.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT) {
+		releaseDepthSlot();
+		return;
+	}
+	if (depthBindlessIndex_ == descriptor::BINDLESS_INVALID_INDEX)
+		depthBindlessIndex_ = gpu_->bindless.add(depthImage_.getView());
+	else
+		gpu_->bindless.update(depthBindlessIndex_, depthImage_.getView());
+}
+
+// Called once no frame still to run reads the image (destroy(), or a build without depth).
+void GraphicsPipeline::releaseDepthSlot() {
+	if (depthBindlessIndex_ == descriptor::BINDLESS_INVALID_INDEX)
+		return;
+	if (gpu_)
+		gpu_->bindless.remove(depthBindlessIndex_);
+	depthBindlessIndex_ = descriptor::BINDLESS_INVALID_INDEX;
+}
+
+// The depth image goes, its bindless slot stays: the next image takes it (see registerDepth()).
 void GraphicsPipeline::destroyAttachments() {
 	framebuffer_.reset();
 	colorImages_.clear();

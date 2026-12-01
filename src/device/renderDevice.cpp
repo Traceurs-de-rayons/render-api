@@ -97,7 +97,7 @@ VkPhysicalDevice renderApi::device::selectBestPhysicalDevice(VkInstance instance
 }
 
 // The command pool of the one-time commands, on the family of submitQueue().
-InitDeviceResult renderApi::device::finishDeviceInitialization(GPU& gpu) {
+InitDeviceResult renderApi::device::finishDeviceInitialization(GPU& gpu, uint32_t bindlessCapacity) {
 	if (!gpu.device) return VK_CREATE_DEVICE_FAILED;
 
 	VkCommandPoolCreateInfo poolInfo{};
@@ -108,6 +108,9 @@ InitDeviceResult renderApi::device::finishDeviceInitialization(GPU& gpu) {
 	poolInfo.flags			  = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 
 	if (vkCreateCommandPool(gpu.device, &poolInfo, nullptr, gpu.commandPool.replace(gpu.device)) != VK_SUCCESS)
+		return VK_CREATE_DEVICE_FAILED;
+
+	if (!gpu.bindless.create(&gpu, bindlessCapacity))
 		return VK_CREATE_DEVICE_FAILED;
 
 	return INIT_DEVICE_SUCCESS;

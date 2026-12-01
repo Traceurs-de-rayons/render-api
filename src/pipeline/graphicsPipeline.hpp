@@ -60,6 +60,9 @@ namespace renderApi::gpuTask {
 
 		VkFormat depthFormat_ = VK_FORMAT_D32_SFLOAT;
 		Image	 depthImage_;
+		bool	 depthEnabled_ = true; // off: no depth image, no depth attachment, no depth test
+		// Slot of the depth image in the bindless table of the GPU; kept when the image is made again.
+		uint32_t depthBindlessIndex_ = descriptor::BINDLESS_INVALID_INDEX;
 		uint32_t width_	 = 0;
 		uint32_t height_ = 0;
 
@@ -104,6 +107,9 @@ namespace renderApi::gpuTask {
 		GraphicsPipeline* passOwner_ = nullptr;
 		bool createDepthResources();
 		void destroyDepthResources();
+		// Puts the depth image in its bindless slot (taken the first time), or gives the slot back without one.
+		void registerDepth();
+		void releaseDepthSlot();
 		bool createSwapchainFramebuffers();
 		bool createAttachments(uint32_t width, uint32_t height);
 		void destroyAttachments();
@@ -139,6 +145,10 @@ namespace renderApi::gpuTask {
 																			VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
 		void setColorFormat(VkFormat format);
 		void setDepthFormat(VkFormat format);
+		// Without depth (fullscreen passes): no depth image is made and the render pass has no depth
+		// attachment. Set before build(); a pipeline drawing in the pass of another follows that one.
+		void setDepthEnabled(bool enabled) { depthEnabled_ = enabled; }
+		bool hasDepth() const { return depthEnabled_; }
 		void addPushConstantRange(VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size);
 
 		void setColorAttachmentCount(uint32_t count);
@@ -204,6 +214,9 @@ namespace renderApi::gpuTask {
 		VkImageView		   getColorImageView(uint32_t index = 0) const { return index < colorImages_.size() ? colorImages_[index].getView() : VK_NULL_HANDLE; }
 		VkImage			   getDepthImage() const { return depthImage_.getHandle(); }
 		VkImageView		   getDepthImageView() const { return depthImage_.getView(); }
+		// Index of the depth image in the bindless table (descriptor::BINDLESS_SET), read in
+		// SHADER_READ_ONLY_OPTIMAL; BINDLESS_INVALID_INDEX without depth. Stays the same after resize().
+		uint32_t		   getDepthBindlessIndex() const { return depthBindlessIndex_; }
 		VkFormat	 getColorFormat(uint32_t index = 0) const { return index < colorFormats_.size() ? colorFormats_[index] : VK_FORMAT_UNDEFINED; }
 		uint32_t	 getColorAttachmentCount() const { return colorAttachmentCount_; }
 		uint32_t	 getWidth() const { return width_; }

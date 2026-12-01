@@ -274,6 +274,11 @@ void GraphicsPipeline::destroySwapchain() {
 bool GraphicsPipeline::createDepthResources() {
 	if (!gpu_ || !gpu_->device)
 		return false;
+	if (!depthEnabled_) {
+		depthImage_.destroy();
+		registerDepth(); // gives back a slot of an earlier build with depth
+		return true;
+	}
 
 	ImageCreateInfo info{};
 	info.width	 = width_;
@@ -287,6 +292,7 @@ bool GraphicsPipeline::createDepthResources() {
 		std::cerr << "GraphicsPipeline: depth image: " << e.what() << std::endl;
 		return false;
 	}
+	registerDepth();
 	return true;
 }
 
@@ -299,7 +305,7 @@ bool GraphicsPipeline::createSwapchainFramebuffers() {
 	if (renderPass_ == VK_NULL_HANDLE) {
 		return true;
 	}
-	if (swapchainImageViews_.empty() || !depthImage_.isValid()) {
+	if (swapchainImageViews_.empty() || (depthEnabled_ && !depthImage_.isValid())) {
 		std::cerr << "GraphicsPipeline: Cannot create swapchain framebuffers" << std::endl;
 		return false;
 	}
@@ -307,7 +313,9 @@ bool GraphicsPipeline::createSwapchainFramebuffers() {
 	swapchainFramebuffers_.clear();
 	swapchainFramebuffers_.resize(swapchainImageViews_.size());
 	for (size_t i = 0; i < swapchainImageViews_.size(); i++) {
-		std::vector<VkImageView> attachments = {swapchainImageViews_[i].get(), depthImage_.getView()};
+		std::vector<VkImageView> attachments = {swapchainImageViews_[i].get()};
+		if (depthEnabled_)
+			attachments.push_back(depthImage_.getView());
 
 		VkFramebufferCreateInfo fbInfo{};
 		fbInfo.sType			 = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;

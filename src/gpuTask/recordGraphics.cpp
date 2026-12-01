@@ -4,7 +4,6 @@
 #include "pipeline/graphicsPipeline.hpp"
 #include "renderDevice.hpp"
 
-#include <array>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -16,9 +15,15 @@ using namespace renderApi::gpuTask;
 void GpuTask::beginGraphicsRenderPass(VkCommandBuffer commandBuffer, uint32_t imageIndex, bool usesSwapchain, VkSubpassContents contents) {
 	auto& pipeline = *graphicsPipelines_[0];
 
-	std::array<VkClearValue, 2> clearValues{};
-	clearValues[0].color		= clearColor_;
-	clearValues[1].depthStencil = {1.0f, 0};
+	// One per attachment, in the order of the render pass: the color ones, then the depth one if any.
+	std::vector<VkClearValue> clearValues(pipeline.getColorAttachmentCount());
+	for (auto& value : clearValues)
+		value.color = clearColor_;
+	if (pipeline.hasDepth()) {
+		VkClearValue depthClear{};
+		depthClear.depthStencil = {1.0f, 0};
+		clearValues.push_back(depthClear);
+	}
 
 	VkRenderPassBeginInfo renderPassInfo{};
 	renderPassInfo.sType			 = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -84,6 +89,7 @@ void GpuTask::drawPipeline(VkCommandBuffer commandBuffer, GraphicsPipeline& pipe
 	const VkDescriptorSet descriptorSet = descriptorSetFor(pipeline);
 	if (descriptorSet != VK_NULL_HANDLE)
 		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.getLayout(), 0, 1, &descriptorSet, 0, nullptr);
+	gpu_->bindless.bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.getLayout());
 
 	for (const auto& pc : pushConstants_)
 		vkCmdPushConstants(commandBuffer, pipeline.getLayout(), pc.stageFlags, pc.offset, pc.size, pc.data.data());

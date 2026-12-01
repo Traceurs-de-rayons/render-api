@@ -1,6 +1,7 @@
 #ifndef RENDER_DEVICE_HPP
 #define RENDER_DEVICE_HPP
 
+#include "../descriptor/bindlessTable.hpp"
 #include "../gpuTask/gpuTask.hpp"
 #include "../utils/extMeshShaderCompat.hpp"
 #include "../utils/utils.hpp"
@@ -41,6 +42,8 @@ namespace renderApi::device {
 		uint32_t		 graphics		= 1;
 		uint32_t		 compute		= 0;
 		uint32_t		 transfer		= 0; // for the user: the library copies on the graphics (else compute) queue
+		// Images the bindless table holds (textures, depth...), fewer when the card takes fewer.
+		uint32_t		 bindlessCapacity = descriptor::BINDLESS_DEFAULT_CAPACITY;
 		std::string		 name			= generateRandomString();
 	};
 
@@ -84,6 +87,9 @@ namespace renderApi::device {
 		bool					 meshShaderSupported = false;
 		PFN_vkCmdDrawMeshTasksEXT cmdDrawMeshTasks	  = nullptr; // loaded when meshShaderSupported
 		VkPhysicalDeviceFeatures features{}; // the core features turned on at creation
+
+		// Images read by index in every pipeline (set descriptor::BINDLESS_SET), made with the device.
+		descriptor::BindlessTable bindless;
 
 		// Copies between the CPU and buffers the CPU cannot see go through one staging buffer,
 		// command buffer and fence, made on first use and reused (transferMutex guards them).
@@ -173,7 +179,7 @@ namespace renderApi::device {
 	gpuLoopThreadResult				gpuThreadLoop(renderApi::device::GPU& gpu);
 	std::vector<PhysicalDeviceInfo> enumeratePhysicalDevices(VkInstance instance);
 	VkPhysicalDevice				selectBestPhysicalDevice(VkInstance instance);
-	InitDeviceResult				finishDeviceInitialization(GPU& gpu);
+	InitDeviceResult				finishDeviceInitialization(GPU& gpu, uint32_t bindlessCapacity = descriptor::BINDLESS_DEFAULT_CAPACITY);
 	QueueFamilies					findQueueFamilies(VkPhysicalDevice device);
 	bool							queueSupportsPresentation(VkPhysicalDevice physicalDevice, uint32_t familyIndex, VkSurfaceKHR surface);
 };

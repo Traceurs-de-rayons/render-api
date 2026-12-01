@@ -28,8 +28,6 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 		return false;
 	}
 
-	// Drawn in the render pass of another pipeline: no render pass, images or swapchain of its own,
-	// and its size (the viewport is set while recording, so a resize of the owner is followed).
 	if (passOwner_) {
 		if (passOwner_->renderPass_ == VK_NULL_HANDLE) {
 			std::cerr << "GraphicsPipeline: " << name_ << " shares a render pass that is not built" << std::endl;
@@ -40,6 +38,7 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 		colorAttachmentCount_ = passOwner_->colorAttachmentCount_;
 		colorFormats_		  = passOwner_->colorFormats_;
 		multisampling_.rasterizationSamples = passOwner_->multisampling_.rasterizationSamples;
+		depthEnabled_		  = passOwner_->depthEnabled_; // the attachments of its render pass
 		dynamicViewport_	  = true;
 		setViewport(width_, height_);
 		return createLayoutAndPipeline(descriptorSetLayout);
@@ -54,7 +53,6 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 			std::cerr << "GraphicsPipeline: SURFACE target without a surface (setSurface)" << std::endl;
 			return false;
 		}
-		// The swapchain sets width_ and height_ to its own size: everything below follows it.
 		if (!createSwapchain())
 			return false;
 	} else {
@@ -92,9 +90,11 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 	depthAttachment.initialLayout  = preserveDepth_ ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 	depthAttachment.finalLayout	   = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
+	// The color attachments, then the depth one when the pipeline has depth.
 	std::vector<VkAttachmentDescription> attachments;
 	attachments.insert(attachments.end(), colorAttachments.begin(), colorAttachments.end());
-	attachments.push_back(depthAttachment);
+	if (depthEnabled_)
+		attachments.push_back(depthAttachment);
 
 	VkAttachmentReference depthAttachmentRef{};
 	depthAttachmentRef.attachment = colorAttachmentCount_;
@@ -104,15 +104,20 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 	subpass.pipelineBindPoint		= VK_PIPELINE_BIND_POINT_GRAPHICS;
 	subpass.colorAttachmentCount	= colorAttachmentCount_;
 	subpass.pColorAttachments		= colorAttachmentRefs.data();
-	subpass.pDepthStencilAttachment = &depthAttachmentRef;
+	subpass.pDepthStencilAttachment = depthEnabled_ ? &depthAttachmentRef : nullptr;
 
 	VkSubpassDependency dependency{};
 	dependency.srcSubpass	 = VK_SUBPASS_EXTERNAL;
 	dependency.dstSubpass	 = 0;
-	dependency.srcStageMask	 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-	dependency.dstStageMask	 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	dependency.srcStageMask	 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dependency.dstStageMask	 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	dependency.srcAccessMask = 0;
-	dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	if (depthEnabled_) {
+		dependency.srcStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+		dependency.dstStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+		dependency.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	}
 
 	VkRenderPassCreateInfo renderPassInfo{};
 	renderPassInfo.sType		   = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -139,15 +144,13 @@ bool GraphicsPipeline::build(VkDescriptorSetLayout descriptorSetLayout, uint32_t
 }
 
 bool GraphicsPipeline::createLayoutAndPipeline(VkDescriptorSetLayout descriptorSetLayout) {
+	// Set 0: the set given by the task, set 1: the bindless table of the GPU.
+	const auto setLayouts = gpu_->bindless.pipelineSetLayouts(descriptorSetLayout);
+
 	VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
-	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	if (descriptorSetLayout != VK_NULL_HANDLE) {
-		pipelineLayoutInfo.setLayoutCount = 1;
-		pipelineLayoutInfo.pSetLayouts	  = &descriptorSetLayout;
-	} else {
-		pipelineLayoutInfo.setLayoutCount = 0;
-		pipelineLayoutInfo.pSetLayouts	  = nullptr;
-	}
+	pipelineLayoutInfo.sType		  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipelineLayoutInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
+	pipelineLayoutInfo.pSetLayouts	  = setLayouts.empty() ? nullptr : setLayouts.data();
 	pipelineLayoutInfo.pushConstantRangeCount = static_cast<uint32_t>(pushConstantRanges_.size());
 	pipelineLayoutInfo.pPushConstantRanges	  = pushConstantRanges_.empty() ? nullptr : pushConstantRanges_.data();
 
@@ -207,7 +210,7 @@ bool GraphicsPipeline::createPipelineObject() {
 	pipelineInfo.pViewportState		 = &viewportInfo_;
 	pipelineInfo.pRasterizationState = &rasterizer_;
 	pipelineInfo.pMultisampleState	 = &multisampling_;
-	pipelineInfo.pDepthStencilState	 = &depthStencil_;
+	pipelineInfo.pDepthStencilState	 = depthEnabled_ ? &depthStencil_ : nullptr; // no depth attachment: no state
 	pipelineInfo.pColorBlendState	 = &colorBlending_;
 
 	const VkDynamicState			 dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -231,6 +234,7 @@ bool GraphicsPipeline::createPipelineObject() {
 
 void GraphicsPipeline::destroy() {
 	destroyAttachments();
+	releaseDepthSlot();
 	pipeline_.reset();
 	pipelineLayout_.reset();
 	renderPass_.reset();
